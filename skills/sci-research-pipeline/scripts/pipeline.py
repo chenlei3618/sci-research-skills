@@ -562,7 +562,7 @@ def sheet(root, state, args, plan):
     emit(root, "docs/tasks/" + tid + ".md", "\n".join(lines) + "\n")
 
 
-def manuscript_check(root, path, plan, final=False):
+def manuscript_check(root, path, plan, final=False, *, allow_keepnext=False):
     mode = "final" if final else "draft"
     cmd = [
         sys.executable,
@@ -587,6 +587,8 @@ def manuscript_check(root, path, plan, final=False):
     ]
     if final:
         cmd.append("--strict")
+        if allow_keepnext:
+            cmd.append("--allow-keepnext")
     for option in ("min_refs", "abs_min", "abs_max"):
         if option in plan.get("journal", {}):
             cmd.extend(["--" + option.replace("_", "-"), str(plan["journal"][option])])
@@ -693,7 +695,10 @@ def papers(root, state, args, plan):
         checkpoint(state, "assembled", 6, fingerprint(root, paths), output=output)
         return
     path = inside(root, cp["assembled"]["output"])
-    files = manuscript_check(root, path, plan, final=True)
+    allow_keepnext = args.allow_keepnext and path.suffix == ".docx"
+    files = manuscript_check(
+        root, path, plan, final=True, allow_keepnext=allow_keepnext
+    )
     require(args.review.strip(), "record visual checks and any remaining limitations")
     require(not args.ppt_ids or args.pptx, "provide --pptx with --ppt-ids")
     ppt_map = []
@@ -739,6 +744,7 @@ def papers(root, state, args, plan):
         fingerprint(root, files),
         review=args.review,
         format=path.suffix,
+        allow_keepnext=allow_keepnext,
         ppt_map=ppt_map,
     )
 
@@ -856,6 +862,11 @@ def main():
     p.add_argument("--width-mm", type=float, default=158)
     p = actions.add_parser("close")
     p.add_argument("--review", required=True)
+    p.add_argument(
+        "--allow-keepnext",
+        action="store_true",
+        help="allow reviewed Word figure/table keepNext settings in this strict audit",
+    )
     p.add_argument("--pptx")
     p.add_argument(
         "--ppt-ids", nargs="+", help="ordered v2 figure IDs included in this deck"

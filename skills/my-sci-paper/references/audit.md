@@ -8,7 +8,10 @@ python "<SKILL_DIR>/scripts/check_my_sci.py" manuscript/draft.md --mode draft --
 python "<SKILL_DIR>/scripts/check_my_sci.py" manuscript/final.docx --mode final --strict --blueprint docs/blueprint.v2.json --references docs/references.json --equations docs/equations.json --json
 ```
 
-- 默认 `--mode final`。退出码 0 表示所选自动检查通过，1 表示有阻断，2 表示命令或输入错误。`--strict` 把警告升级为阻断。`--mode quick` 用于对已有独立 `.docx`/`.md` 做快速体检（保留五章结构、摘要、引文顺排、学位论文腔、全角空格、生僻数学字符、`keepNext` 黑点及原生 MathType 数量/残余 TeX 检查，但不因缺少 `--references` / `--equations` JSON 而阻断）。`--mode final` 下若正文有参考文献或 MathType 公式但缺逐条核验记录会直接阻断。如需允许图表段保留 `keepNext`，可追加 `--allow-keepnext`。
+- 默认 `--mode final`。退出码 0 表示所选自动检查通过，1 表示有阻断，2 表示命令或输入错误。
+- `--mode quick` 用于已有稿件的快速体检。未提供文献和公式清单时会提示。终稿有文献或 MathType 公式却缺相应清单时直接阻断。`--strict` 在各模式下都把警告升级为阻断。
+- DOCX、Markdown 和 TXT 统一检查全角空格、替换符、空方框、孤立组合符和可疑数学字符。结果见 JSON 的 `characters.fullwidth_spaces` 和 `characters.bad_chars`。Word 保留原 `docx_format` 字段。检查时用 NFC 识别等价的重音拼写，原稿不改写。对 Markdown 按源文本扫描，代码和示例中的字符也可能触发提示。
+- Word 额外核对 MathType、残余 TeX 和图表段落分页属性。确认需要 `keepNext` 时，给单稿命令或总控 `close` 追加 `--allow-keepnext`。段落计数仍保留，其他警告和证据检查不受影响。
 - 默认为中文五章结构。摘要按非空白字符统计，用 `--abs-min`、`--abs-max`、`--min-refs` 适配明确的投稿要求。按方括号顺序编码制检查引用和文末编号。章节 2 只提示疑似具体配置，例如“学习率为 0.001”，一般性的“训练集”不触发该提示。
 - 检查编译后的稿件。初稿只接受蓝图中 `kind` 为 `method`、`apparatus`、`protocol` 或 `mixed` 的独立图位 `[[FIG:id]]`，同一图位不可重复。兼容旧式 `[待插入最终框图｜图 1｜总体框架]`，按蓝图图号及可选标题核对。所有未解引用、未解表位、待补材料与终稿图位均阻断。图数、首引、图表文件和跨版本编号一致性另由总控核查。
 - `--json` 返回机器可读结果。查看 `blockers`、`warnings`、`slots`、`reference_record_issues` 和 `docx_format.objects`，不要只读取一行摘要。即使检查通过，仍需人工核验研究结论和逐页排版。

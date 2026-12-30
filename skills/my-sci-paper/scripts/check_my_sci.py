@@ -11,6 +11,7 @@ import json
 import posixpath
 import re
 import sys
+import unicodedata
 import xml.etree.ElementTree as ET
 import zipfile
 from collections import Counter
@@ -44,9 +45,36 @@ THESIS_OR_AI_PHRASES = [
     "综上所述", "具有重要意义", "提供有力支撑", "全面验证了优越性",
 ]
 
-# Detect replacement chars, square boxes, combining diacritics, and rare Unicode math symbols
-# that typically indicate formulas missed during MathType conversion.
-GARBLED_MATH_RE = re.compile(r"[\ufffd\u25a1\u0300-\u036f\U0001D400-\U0001D7FF\u2208\u2211\u221a\u2225\u225c]")
+# Preserve mathematical alphabets and U+3000. Compatibility normalization (NFKC)
+# would silently turn them into ordinary letters and spaces.
+GARBLED_MATH_RE = re.compile(r"[\ufffd\u25a1\U0001D400-\U0001D7FF\u2208\u2211\u221a\u2225\u225c]")
+COMBINING_MARKS = re.compile(r"[\u0300-\u036f]+")
+
+
+def nfc(text: str) -> str:
+    return unicodedata.normalize("NFC", text)
+
+
+def audit_characters(text: str) -> dict[str, Any]:
+    """Scan original text, including leading and trailing spaces, without rewriting the file."""
+    text = nfc(text)
+    bad = Counter(GARBLED_MATH_RE.findall(text))
+    for marks in COMBINING_MARKS.finditer(text):
+        # A non-composable accent in a surname is valid. Still catch detached
+        # marks and manual decorations on a variable next to a math operator.
+        index = marks.start()
+        if index == 0 or not text[index - 1].isalpha():
+            bad.update(marks.group())
+        elif ((index < 2 or not text[index - 2].isalpha())
+              and re.match(r"[ \t]*[=<>≤≥±×÷∝≈]", text[marks.end():])):
+            bad.update(marks.group())
+    spaces = text.count("\u3000")
+    warnings = []
+    if bad:
+        warnings.append(f"请复核疑似乱码、孤立组合符或未转换的生僻数学字符 {dict(bad)}")
+    if spaces:
+        warnings.append(f"检测到 {spaces} 处全角空格，请按版式换成半角空格")
+    return {"bad_chars": dict(bad), "fullwidth_spaces": spaces, "warnings": warnings}
 
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
@@ -187,12 +215,10 @@ def audit_docx_formatting(path: Path, equations: Path | None = None, allow_keepn
 
     if root.find(".//" + OMML + "oMath") is not None:
         issues.append("仍有 Office 公式，待转换为目标 MathType 格式")
-    bad_chars = Counter()
-    keep_next_figtab = fullwidth_spaces = leftover_tex = raw_md = 0
+    characters = audit_characters("\n".join(_text(p) for p in root.iter(W + "p")))
+    keep_next_figtab = leftover_tex = raw_md = 0
     for p in root.iter(W + "p"):
         txt = _text(p)
-        fullwidth_spaces += txt.count("\u3000")
-        bad_chars.update(GARBLED_MATH_RE.findall(txt))
         if "tex translation failed" in txt.lower():
             issues.append("检测到 MathType 转换失败标记")
         if re.search(r"\$[^$\n]+\$|\\[\[\]()]", txt):
@@ -207,17 +233,14 @@ def audit_docx_formatting(path: Path, equations: Path | None = None, allow_keepn
         issues.append(f"{leftover_tex} 段残留 LaTeX 定界符，需完成公式转换")
     if raw_md:
         warnings.append(f"{raw_md} 段疑似残留未解析 Markdown 或源式标记")
-    if bad_chars:
-        warnings.append(f"检测到疑似乱码/未入 MathType 的生僻数学字符 {dict(bad_chars)}")
-    if fullwidth_spaces:
-        warnings.append(f"检测到 {fullwidth_spaces} 处全角空格（Word 显示标记下呈方框），请改用半角双空格")
+    warnings.extend(characters["warnings"])
     if keep_next_figtab and not allow_keepnext:
         warnings.append(f"检测到 {keep_next_figtab} 处图表段落含 keepNext（Word 左侧小黑点风险，如需保留请加 --allow-keepnext）")
     return {
         "checked": True, "ole_count": len(ole_files), "dsmt4_count": len(objects),
         "objects": objects, "source_map_supplied": equations is not None,
-        "bad_chars": dict(bad_chars), "keep_next_figtab": keep_next_figtab,
-        "fullwidth_spaces": fullwidth_spaces, "leftover_tex": leftover_tex,
+        "bad_chars": characters["bad_chars"], "keep_next_figtab": keep_next_figtab,
+        "fullwidth_spaces": characters["fullwidth_spaces"], "leftover_tex": leftover_tex,
         "raw_md": raw_md, "issues": issues, "warnings": warnings,
     }
 
@@ -331,10 +354,11 @@ def audit_sources(body: str, refs: str, path: Path | None) -> list[str]:
         if identifier in identifiers:
             issues.append(f"[{n}] 核验表中来源标识重复")
         identifiers.add(identifier)
-        title = compact(row["title"])
+        title = compact(nfc(row["title"]))
         if not title or title not in compact(entries[n]):
             issues.append(f"[{n}] 题名与文末著录不符")
-        if not any(row["claim"].strip() in line and any(
+        claim = nfc(row["claim"]).strip()
+        if not any(claim in line and any(
             n in parse_citation_numbers(re.sub(r"\s+", "", token)) for token in CITE.findall(line)
         ) for line in body.splitlines()):
             issues.append(f"[{n}] 核验论断与引文未在同段匹配")
@@ -349,7 +373,7 @@ def audit_manuscript(path: Path, min_refs: int = 30, abs_min: int = 300, abs_max
                      allow_keepnext: bool = False) -> dict[str, Any]:
     if mode not in {"draft", "final", "quick"} or min_refs < 0 or not 0 <= abs_min <= abs_max:
         raise ValueError("质检模式或字数、文献数范围无效")
-    text = load_text(path)
+    text = nfc(load_text(path))
     blockers: list[str] = []
     warnings: list[str] = []
 
@@ -422,6 +446,10 @@ def audit_manuscript(path: Path, min_refs: int = 30, abs_min: int = 300, abs_max
         warnings.extend(docx_fmt["warnings"])
         if mode == "final" and docx_fmt["dsmt4_count"] and not equations:
             blockers.append("终稿存在 MathType 公式但缺逐式核验清单")
+        chars = docx_fmt
+    else:
+        chars = audit_characters(text)
+        warnings.extend(chars["warnings"])
     if strict and warnings:
         blockers.append(f"严格模式需处理全部 {len(warnings)} 条警告")
     verdict = "自动检查通过" if not blockers else f"发现 {len(blockers)} 项阻断"
@@ -429,11 +457,13 @@ def audit_manuscript(path: Path, min_refs: int = 30, abs_min: int = 300, abs_max
         verdict = "自动检查通过，仍有待复核警告"
     return {
         "file": str(path), "mode": mode, "strict": strict, "verdict": verdict,
+        "allow_keepnext": is_word and allow_keepnext,
         "abstract_chars": abs_len, "abstract_range": [abs_min, abs_max],
         "missing_chapters": missing_chapters, "chapters_in_order": found_order == sorted_order,
         "citations": cit, "reference_record_issues": evidence_issues,
         "reference_register_supplied": references is not None, "ch2_leak_warnings": ch2_leaks,
         "placeholders_count": len(slots["found"]), "slots": slots,
+        "characters": {k: chars[k] for k in ("bad_chars", "fullwidth_spaces")},
         "docx_format": docx_fmt, "blockers": blockers, "warnings": warnings,
         "limits": "仅核对稿件与本地记录，文献真伪、论据、逐式内容、Word 可编辑性及渲染版面需另行核实。",
     }

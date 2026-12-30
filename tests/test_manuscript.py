@@ -149,6 +149,53 @@ class TestManuscript(unittest.TestCase):
         self.assertIn("≜", r["docx_format"]["bad_chars"])
         self.assertTrue(any("生僻数学字符" in w for w in r["warnings"]))
 
+    def test_character_audit_consistent_across_formats(self):
+        body = "\u3000信号 𝓜 ≜ √。重复 𝓜。\u3000"
+        expected = {"bad_chars": {"𝓜": 2, "≜": 1, "√": 1}, "fullwidth_spaces": 2}
+        for suffix in (".md", ".txt", ".docx"):
+            with self.subTest(suffix=suffix):
+                self.paper = self.root / ("sample" + suffix)
+                if suffix == ".docx":
+                    word_fixture(self.paper, body=body)
+                else:
+                    self.paper.write_text(manuscript(body), encoding="utf-8-sig")
+                original = self.paper.read_bytes()
+                for mode in ("draft", "quick", "final"):
+                    report = self.audit("--mode", mode, "--allow-keepnext")
+                    self.assertEqual(report["characters"], expected)
+                    self.assertEqual(len(report["warnings"]), 2)
+                    self.assertEqual(report["docx_format"]["checked"], suffix == ".docx")
+                self.audit("--mode", "final", "--strict", "--allow-keepnext", status=1)
+                self.assertEqual(original, self.paper.read_bytes())
+
+    def test_foreign_names_with_precomposed_and_combining_accents(self):
+        names = "José / Jose\u0301, Müller / Mu\u0308ller, Dvořák / Dvor\u030ca\u0301k, Q\u0301adir"
+        for suffix in (".md", ".docx"):
+            self.paper = self.root / ("names" + suffix)
+            if suffix == ".docx":
+                word_fixture(self.paper, body=names)
+            else:
+                self.paper.write_text(manuscript(names), encoding="utf-8")
+            report = self.audit("--strict", "--allow-keepnext")
+            self.assertFalse(report["characters"]["bad_chars"])
+            self.assertFalse(report["warnings"])
+
+    def test_reference_comparison_uses_canonical_spelling(self):
+        paper = manuscript(citations=True).replace("Synthetic audit fixture", "Jose\u0301 study")
+        paper = paper.replace("此处为引文验证测试", "José 的研究")
+        self.paper.write_text(paper, encoding="utf-8")
+        record = reference_record()
+        row = record["references"][0]
+        row.update(title="José study", claim="Jose\u0301 的研究")
+        self.audit("--references", self.save("names", record), "--strict")
+        row["title"] = "Jose study"
+        self.audit("--references", self.save("names", record), "--strict", status=1)
+
+    def test_detached_accents_and_replacement_characters_still_flagged(self):
+        self.paper.write_text(manuscript("Jose\u0301 \u0301 □ � ∑ x\u0302 = 1"), encoding="utf-8")
+        report = self.audit("--strict", status=1)
+        self.assertEqual(report["characters"]["bad_chars"], {"\u0301": 1, "□": 1, "�": 1, "∑": 1, "\u0302": 1})
+
     def test_malformed_input(self):
         self.audit("--blueprint", self.save("bad", {}), status=2)
         self.audit("--references", self.root / "missing.json", status=2)

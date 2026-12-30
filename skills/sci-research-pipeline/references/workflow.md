@@ -136,4 +136,6 @@ python -X utf8 $Pipe --project $P close --review "填写实际目检记录" --pp
 python -X utf8 $Pipe --project $P status
 ~~~
 
+默认终审保持严格。图表段落含 `keepNext` 时，先核实图与题注是否需要同页。确需保留时可执行 `python -X utf8 $Pipe --project $P close --allow-keepnext --review "填写实际核对的图号与同页理由"`，有 PPT 时沿用相应参数。选项仅作用于本次 Word 终审，其他警告、文献和逐式清单仍按原规则检查。终审报告和成功后的 `checkpoints.closed.allow_keepnext` 记录本次选择。
+
 `close` 只检查最后一次合稿的格式。交付 Markdown 时不要声称已验证 Word。各步骤的检查报告在 `docs/audit`。若稿件、插图或证据已更改，旧状态不能作为最新验收凭据。正式交付审核另外使用[七节反馈单](../../codex-architect-loop/templates/feedback.md)。

@@ -17,7 +17,7 @@ PIPE = (
     / "skills/sci-research-pipeline/scripts/pipeline.py"
 )
 PIXEL = base64.b64decode(
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII="
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
 )
 WORKER = r"""
 import os
@@ -366,6 +366,45 @@ class Workflow(unittest.TestCase):
         out = Document(str(f.with_name("assembled.docx")))
         self.assertEqual(len(out.inline_shapes), 1)
         self.call("close", "--review", "synthetic check")
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("docx"), "optional python-docx dependency"
+    )
+    def test_word_close_keepnext_opt_out_is_limited(self):
+        from docx import Document
+
+        self.prepare(word=True)
+        self.save("charts/flow.png", PIXEL)
+        draft = "manuscript/draft.docx"
+        report = "docs/audit/assembled.docx.json"
+        doc = Document()
+        for line in self.read("manuscript/draft.v2.md").splitlines():
+            paragraph = doc.add_paragraph(line)
+            if line == "[[FIG:flow]]":
+                paragraph.paragraph_format.keep_with_next = True
+        doc.save(str(self.root / draft))
+        self.call("assemble", "--word", draft)
+        close = ["close", "--review", "figure should stay with its caption"]
+        self.call(*close, fail="assembled.docx")
+        self.assertFalse(self.data(report)["allow_keepnext"])
+        self.assertEqual(self.data(report)["docx_format"]["keep_next_figtab"], 1)
+        self.assertNotIn("closed", self.call("status")["checkpoints"])
+
+        self.call(*close, "--allow-keepnext")
+        audit = self.data(report)
+        self.assertTrue(audit["strict"])
+        self.assertTrue(audit["allow_keepnext"])
+        self.assertEqual(audit["docx_format"]["keep_next_figtab"], 1)
+        self.assertTrue(
+            self.data("research_state.json")["checkpoints"]["closed"]["allow_keepnext"]
+        )
+
+        doc.add_paragraph("额外\u3000空格")
+        doc.save(str(self.root / draft))
+        self.call("assemble", "--word", draft)
+        self.call(*close, "--allow-keepnext", fail="assembled.docx")
+        self.assertEqual(self.data(report)["docx_format"]["fullwidth_spaces"], 1)
+        self.assertNotIn("closed", self.call("status")["checkpoints"])
 
 
 if __name__ == "__main__":

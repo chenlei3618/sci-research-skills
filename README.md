@@ -1,4 +1,4 @@
-# SCI Research Skills · V2.0
+# SCI Research Skills · V2.0.1
 
 为工科论文组织从课题设计、本地试验到写作交付的四个 Skill。日常只需调用 **sci-research-pipeline**。已有稿件只改图、只写作或只验收任务时可以单独调用相应技能。
 
@@ -67,7 +67,7 @@ python -X utf8 installer.py --target codex --restore <备份ID>
 
 1. 保留历史原稿、原图和代码。旧项目可独立使用写作、绘图和检查工具。需要接入总控时初始化状态，补录原始数据、版本和已查看单元。无法追溯的旧结果不能虚构运行记录。
 2. 原先简写图位可在初稿检查中按蓝图识别，自动回填使用稳定 ID。正文使用 `[[REF:flow]]`，独立一段用 `[[FIG:flow]]` 或 `[[TAB:scores]]`。五类图共用图号，表另编号。
-3. 已有独立稿件快速体检可用 `--mode quick`，初稿检查用 `--mode draft`，终稿交付前用 `--mode final --strict`。逐条文献核验以及 Word 逐式核验需要真实记录。Word 默认排查全角空格方框、未入 MathType 的生僻数学字符与图表段 `keepNext` 黑点（如需保留 `keepNext` 可加 `--allow-keepnext`）。Word 回填基于与 v2 同步的 DOCX 初稿，保留原稿。MathType 转换与编辑性需在具备条件的环境核实。PPT 静态程序核对页面结构和显式样式，仍需目检。
+3. 已有独立稿件快速体检可用 `--mode quick`，初稿检查用 `--mode draft`，终稿交付前用 `--mode final --strict`。DOCX、Markdown 和 TXT 统一检查全角空格、可疑数学字符与孤立组合符。使用 Unicode NFC 比对等价拼写，原稿保持不变。逐条文献核验和 Word 逐式核验需要真实记录。确认图表与题注需要同页时，单稿质检和总控 `close` 均可加 `--allow-keepnext`，只免除该次 Word 分页提示。Word 回填基于与 v2 同步的 DOCX 初稿，保留原稿。MathType 转换与编辑性需在具备条件的环境核实。PPT 静态程序核对页面结构和显式样式，仍需目检。
 4. 交付反馈单第七节初始为 `review_decision: pending`。预检后审核人核对文件与实验结果。批准必须绑定当前交付摘要。使用 `--require-approval` 单独验证。审核流程与安装、提交、推送彼此分开。
 
 [MIT License](LICENSE)
