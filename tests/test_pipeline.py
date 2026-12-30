@@ -258,7 +258,7 @@ class Workflow(unittest.TestCase):
             parts.append("见[[REF:" + key + "]]。\n\n[[" + token + ":" + key + "]]\n")
         self.save("manuscript/source.md", manuscript("\n".join(parts), citations=True))
 
-    def prepare(self, word=False):
+    def prepare(self, word=False, style=None, override=None):
         self.launch()
         self.choose()
         a = []
@@ -290,8 +290,15 @@ class Workflow(unittest.TestCase):
         spec = dict(
             chapters=[dict(title=str(i), purpose="示例") for i in range(5)], assets=a
         )
+        if style is not None:
+            spec["figure_style"] = style
         self.save("docs/assets.json", spec)
         self.call("blueprint")
+        if style is not None:
+            self.assertIn(style, self.read("docs/03_paper_blueprint.md"))
+            spec.pop("figure_style")
+        if override is not None:
+            spec["figure_style"] = override
         self.write_draft([t["id"] for t in a])
         self.call("draft")
         self.assertIn("[[FIG:old]]", self.read("manuscript/draft.v1.md"))
@@ -303,6 +310,24 @@ class Workflow(unittest.TestCase):
         self.call("revise")
         self.assertIn("平均绝对误差", self.read("docs/04_codex_flowchart_brief.md"))
         self.save("docs/references.json", reference_record())
+
+    def test_style_survives_renumbering(self):
+        style = "贴图编号，侧列清单。模型甲为蓝色实线。"
+        self.prepare(style=style)
+        for version in (1, 2):
+            self.assertEqual(self.data(f"docs/blueprint.v{version}.json")["figure_style"], style)
+        for name in ("03_paper_blueprint", "04_codex_flowchart_brief"):
+            self.assertIn(style, self.read(f"docs/{name}.md"))
+        self.assertNotIn(style, self.read("manuscript/draft.v2.md"))
+
+    def test_explicit_redesign_overrides_previous_style(self):
+        original, revised = "编号配清单", "原位文本框"
+        self.prepare(style=original, override=revised)
+        self.assertEqual(self.data("docs/blueprint.v1.json")["figure_style"], original)
+        self.assertEqual(self.data("docs/blueprint.v2.json")["figure_style"], revised)
+        brief = self.read("docs/04_codex_flowchart_brief.md")
+        self.assertIn(revised, brief)
+        self.assertNotIn(original, brief)
 
     def test_renumbering_and_close(self):
         self.prepare()

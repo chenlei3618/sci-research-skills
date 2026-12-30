@@ -244,6 +244,34 @@ class TestManuscript(unittest.TestCase):
         self.assertTrue(any("空回车段落" in w for w in r_doc["warnings"]))
         self.assertTrue(any("表格排版" in w for w in r_doc["warnings"]))
 
+    def test_v203_body_length_limit_and_chapter_counts(self):
+        # 1. Explicit --body-min triggers warning on short text
+        r_short = self.audit("--body-min", "7500")
+        self.assertTrue(any("低于建议下限" in w for w in r_short["warnings"]))
+
+        # 2. Realistic 9,000 Hanzi manuscript passes default 7500-13500 cleanly
+        mid_body = (
+            "摘要：针对合成测试问题，提出测试方法。" + "测试" * 152 + "\n关键词：测试\n"
+            "1 引言\n" + "引言" * 800 + "\n"
+            "2 研究方法\n" + "方法" * 1200 + "\n"
+            "3 试验介绍\n" + "试验" * 800 + "\n"
+            "4 结果与讨论\n" + "结果" * 1400 + "\n"
+            "5 总结\n" + "总结" * 300 + "\n参考文献\n"
+        )
+        self.paper.write_text(mid_body, encoding="utf-8")
+        r_ok = self.audit("--strict")
+        self.assertEqual(r_ok["body_hanzi"], 9017)
+        self.assertEqual(r_ok["chapter_hanzi"]["1 引言"], 1602)
+        self.assertTrue(5000 <= r_ok["est_en_words_range"][0] <= 5700)
+
+        # 3. Over-long 15,000 Hanzi manuscript warns by default and passes with --body-max 16000
+        long_body = mid_body.replace("结果" * 1400, "结果" * 4500, 1)
+        self.paper.write_text(long_body, encoding="utf-8")
+        r_long = self.audit()
+        self.assertTrue(any("超出建议上限" in w for w in r_long["warnings"]))
+        self.audit("--strict", status=1)
+        self.audit("--strict", "--body-max", "16000")
+
     def test_malformed_input(self):
         self.audit("--blueprint", self.save("bad", {}), status=2)
         self.audit("--references", self.root / "missing.json", status=2)

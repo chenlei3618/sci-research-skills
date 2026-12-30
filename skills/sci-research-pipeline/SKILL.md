@@ -6,7 +6,7 @@ description: >-
   sci-method-figures 精绘并回填 Word 或 Markdown。也用于续接项目、判断证据失效及科研返工。
 ---
 
-# SCI 科研全流程 V2.0.1
+# SCI 科研全流程 V2.0.2
 
 本 Skill 维护阶段顺序和科研项目状态。按用户指定的工作范围执行。只审稿、画一张图或验收一项任务时，直接调用相应技能。已获授权的本地工作连续完成，避免要求用户给下一个技能重复粘贴材料。不要自动发布论文、推送代码或代用户批准交付。
 
@@ -44,7 +44,7 @@ description: >-
 
 ## 4 动笔前规划所有图表
 
-结合 [sci-method-figures 选图指南](../sci-method-figures/references/figure-selection.md) 判断每个读者问题需要什么证据。按五章规划章节目的、首引小节和段落、稳定 ID、中英文标题、读者问题、主张 ID、数据来源、制图脚本及交付文件。核对结果图和表并由真实数据生成。方法图先定草图与素材。
+结合 [sci-method-figures 选图指南](../sci-method-figures/references/figure-selection.md) 判断每个读者问题需要什么证据。按五章规划章节目的、首引小节和段落、稳定 ID、中英文标题、读者问题、主张 ID、数据来源、制图脚本及交付文件。核对结果图和表并由真实数据生成。方法图先定草图与素材。按[绘图选择指南](../sci-method-figures/references/design-choices.md)确定本稿共用的图例与标注约定，可将它们保存在 `docs/assets.json` 顶层 `figure_style`。新论文根据数据重新选用合适的风格。
 
 `blueprint` 生成 v1、`docs/03_paper_blueprint.md`、`evidence.csv`。分别统计方法、装置、协议、混合、结果和表。五类图按首引共用图号，表单独编号。无独立信息的图可省略，避免图表重复呈现同一证据。
 
@@ -52,10 +52,10 @@ description: >-
 
 调用 [my-sci-paper](../my-sci-paper/SKILL.md) 按蓝图完成带稳定标记的 `manuscript/source.md`。正文写 `[[REF:id]]`，独立一段写 `[[FIG:id]]` 或 `[[TAB:id]]`。执行 `draft` 嵌入结果图、表和双语标题，方法等待绘图位暂留。检查实际初稿与文献依据。
 
-通读全文，逐图决定保留、拆分、合并、删除或移至补充材料。先记录变更理由和术语约定，同步改源稿与清单。对新增主张先回到阶段 3。执行 `revise`，按首次引用重排图号和表号，产出 v2、旧新图号对照及 `docs/04_codex_flowchart_brief.md`。不直接改编译稿。
+通读全文，逐图决定保留、拆分、合并、删除或移至补充材料。合图要说清比较、局部解释、输入输出或证据互补关系。将布局、标注和组图理由写入相应 `brief`。记录变更理由与术语约定，同步改源稿、子图字母和清单。对新增主张先回到阶段 3。执行 `revise`，按首次引用重排图号和表号，产出 v2、旧新图号对照及 `docs/04_codex_flowchart_brief.md`。不直接改编译稿。
 
 ## 6 精绘、合稿与交付
 
-调用 [sci-method-figures](../sci-method-figures/SKILL.md)。按照真实研究过程划分区域，从现场或实测输入到中间数据对象、公式、算子、分支与实测效果。保留来源。按作者偏好使用加粗 Times New Roman、分区配色和下置图题。交付无重复总图题的插图、可编辑源稿和按要求一图一页的 PPTX。检查每页对应的稳定 ID、图号及可编辑对象。
+调用 [sci-method-figures](../sci-method-figures/SKILL.md)。按照真实研究过程划分区域，从现场或实测输入到中间数据对象、公式、算子、分支与实测效果。保留来源。沿用本稿已定设计，加粗 Times New Roman，图题下置。总图可有功能分区，装置按照片选标注，协议按划分单位组织，结果图白底、数据元素可多色。按 `sci-method-figures` 第 4 节复核。交付无重复总图题的插图、可编辑源稿和按要求一图一页的 PPTX。检查每页对应的稳定 ID、图号及可编辑对象。
 
 再用 [my-sci-paper](../my-sci-paper/SKILL.md) 统一正文、图题、公式、符号和引文。执行 `assemble` 另存合稿，逐图比对原始结果、表格、图题和首引。Word 使用与 v2 同步的排版初稿。核对逐式来源、原生对象和渲染页。环境不足时明确交付格式及未完成项。执行 `close` 记录检查范围与实测结果。确认 Word 的图表与题注需要同页时可用 `close --allow-keepnext`，在 `--review` 记录保留理由。其他严格检查照常执行。交付稿件、图源、证据清单和反馈单。

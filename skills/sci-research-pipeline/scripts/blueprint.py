@@ -20,6 +20,8 @@ def label(asset, en=False):
 
 
 def validate_assets(root, plan, claims, final=False):
+    if "figure_style" in plan:
+        field(plan, "figure_style")
     assets = {}
     files = set()
     for a in plan["assets"]:
@@ -181,6 +183,8 @@ def publish(root, plan, claims, runs, previous=None):
         f"{i}. {field(s,'title')}    {field(s,'purpose')}"
         for i, s in enumerate(plan["chapters"], 1)
     ]
+    if "figure_style" in plan:
+        glossary += ["## 本稿绘图约定", "", field(plan, "figure_style"), ""]
     lines += [""] + glossary
     lines += [
         "",
@@ -210,10 +214,10 @@ def publish(root, plan, claims, runs, previous=None):
                 f"## {label(a)}  {a['title_zh']} / {a['title_en']}",
                 "",
                 f"- 章节 {a['section']}，图位 [[FIG:{a['id']}]]，回答“{a['question']}”",
-                f"- 数据对象、公式与路径方向    {field(a,'brief')}",
+                f"- 绘图要求与面板关系    {field(a,'brief')}",
                 f"- 素材及来源    {a['source']}",
                 f"- 插图文件    {a['file']}，以独立图注嵌入，保留子图标题。",
-                "- 依据 sci-method-figures 绘制，核对符号、箭头、证据来源和一图一页的可编辑版本。",
+                "- 依据 sci-method-figures 绘制，核对组图理由、标注与证据。保持本稿映射，按需一图一页转为可编辑 PPT。",
                 "",
             ]
     if previous is not None:

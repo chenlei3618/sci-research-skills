@@ -83,6 +83,7 @@ python -X utf8 $Pipe --project $P run --task tasks/C1.json -- python src/confirm
 ~~~json
 {
   "terms": {"F1": "F1 分数", "S": "传感器集合"},
+  "figure_style": "本稿同一模型跨图沿用颜色与点形。试验台器件密集，照片编号配右侧清单。",
   "chapters": [
     {"title": "引言", "purpose": "比较最接近的工作并提出假设"},
     {"title": "研究方法", "purpose": "说明表示、算子和预测"},
@@ -121,7 +122,7 @@ python -X utf8 $Pipe --project $P run --task tasks/C1.json -- python src/confirm
 ~~~
 
 1. `python -X utf8 $Pipe --project $P draft` 生成 `manuscript/draft.v1.md`。核对蓝图内全部 ID 和首次引用顺序。正文修改在源稿完成。
-2. 按全文复核图数。将 `review` 字段加在 `docs/assets.json` 顶层，写清保留、拆分、合并、移除的理由。每张待绘图填写 `brief`，含已确定的术语、版心、公式、数据对象、连线与具体来源。同步修改源稿。新增主张先重新决策。
+2. 按全文复核图数。可选顶层 `figure_style` 为非空字符串，记录本稿已经选定的共同视觉约定。`revise` 省略它时沿用 v1 的值，若经过明确改版可写入新值。未使用该字段的旧项目保持原行为。程序把约定传到蓝图和精绘任务单，不改已有图片。将 `review` 字段加在 `docs/assets.json` 顶层，写清保留、拆分、合并、移除的理由。每张待绘图填写 `brief`，按图型记录版式、标注、组图理由、术语及素材。方法图写清算子与连线，协议图写清隔离单位与边界。同步修改源稿及面板字母。新增主张先重新决策。
 3. `python -X utf8 $Pipe --project $P revise` 生成 `manuscript/draft.v2.md`、`docs/blueprint.v2.json`、`docs/04_codex_flowchart_brief.md`，更新 `evidence.csv` 和含编号对照的蓝图。初稿另存。结果图、表、源稿或任务单变更后重做相应检查。
 
 ## 六　回填与终审

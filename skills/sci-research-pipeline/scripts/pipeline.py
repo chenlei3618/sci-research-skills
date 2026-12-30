@@ -589,7 +589,7 @@ def manuscript_check(root, path, plan, final=False, *, allow_keepnext=False):
         cmd.append("--strict")
         if allow_keepnext:
             cmd.append("--allow-keepnext")
-    for option in ("min_refs", "abs_min", "abs_max"):
+    for option in ("min_refs", "abs_min", "abs_max", "body_min", "body_max", "recent_years", "min_recent_ratio"):
         if option in plan.get("journal", {}):
             cmd.extend(["--" + option.replace("_", "-"), str(plan["journal"][option])])
     files = []
@@ -620,11 +620,13 @@ def papers(root, state, args, plan):
             isinstance(spec["chapters"], list) and len(spec["chapters"]) == 5,
             "supply five chapter plans",
         )
+        previous = None if initial else load(inside(root, "docs/blueprint.v1.json"))
+        if previous is not None and "figure_style" in previous:
+            spec.setdefault("figure_style", previous["figure_style"])
         assets = blueprint.validate_assets(root, spec, claims)
         draft = None if initial else read(inside(root, args.source))
         order = blueprint.order_assets(assets, draft)
         current = blueprint.number(spec, assets, order, v)
-        previous = None if initial else load(inside(root, "docs/blueprint.v1.json"))
         paths = [f"docs/blueprint.v{v}.json"]
         for a in assets.values():
             if a["kind"] in ("result", "table", "mixed"):

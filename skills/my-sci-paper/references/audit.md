@@ -12,7 +12,7 @@ python "<SKILL_DIR>/scripts/check_my_sci.py" manuscript/final.docx --mode final 
 - `--mode quick` 用于已有稿件的快速体检。未提供文献和公式清单时会提示。终稿有文献或 MathType 公式却缺相应清单时直接阻断。`--strict` 在各模式下都把警告升级为阻断。
 - DOCX、Markdown 和 TXT 统一检查全角空格、替换符、空方框、孤立组合符和可疑数学字符。结果见 JSON 的 `characters.fullwidth_spaces` 和 `characters.bad_chars`。Word 保留原 `docx_format` 字段。检查时用 NFC 识别等价的重音拼写，原稿不改写。对 Markdown 按源文本扫描，代码和示例中的字符也可能触发提示。
 - Word 额外核对 MathType、残余 TeX 和图表段落分页属性。确认需要 `keepNext` 时，给单稿命令或总控 `close` 追加 `--allow-keepnext`。段落计数仍保留，其他警告和证据检查不受影响。
-- 默认为中文五章结构。摘要按非空白字符统计，默认要求首句直接以“针对……”切入（不先写背景铺垫句），用 `--abs-min`、`--abs-max`、`--min-refs`、`--recent-years`（默认 5）、`--min-recent-ratio`（默认 0.50，文献 ≥ 5 篇时启用）适配明确的投稿要求。按方括号顺序编码制检查引用和文末编号，并统计近 5 年参考文献占比。章节 2 只提示疑似具体配置，例如“学习率为 0.001”，一般性的“训练集”不触发该提示。
+- 默认为中文五章结构。摘要按非空白字符统计，默认要求首句直接以“针对……”切入（不先写背景铺垫句），用 `--abs-min`、`--abs-max`、`--min-refs`、`--recent-years`（默认 5）、`--min-recent-ratio`（默认 0.50，文献 ≥ 5 篇时启用）、`--body-min`（默认 7500 汉字）、`--body-max`（默认 13500 汉字，估算英文约 4,500–8,000 词；正文字数 ≥ 500 字或显式传参时检查）适配明确的投稿要求。按方括号顺序编码制检查引用和文末编号，并统计近 5 年参考文献占比与第 1–5 章分章汉字数。章节 2 只提示疑似具体配置，例如“学习率为 0.001”，一般性的“训练集”不触发该提示。
 - Word `.docx` 额外检查：顶层多余空回车段落（`empty_paragraphs`）、独立公式是否误用无边框表格排版（`formula_tables`，应改用纯段落双制表位 `\t公式\t(n)`），以及图表段 `keepNext` 黑点。
 - 检查编译后的稿件。初稿只接受蓝图中 `kind` 为 `method`、`apparatus`、`protocol` 或 `mixed` 的独立图位 `[[FIG:id]]`，同一图位不可重复。兼容旧式 `[待插入最终框图｜图 1｜总体框架]`，按蓝图图号及可选标题核对。所有未解引用、未解表位、待补材料与终稿图位均阻断。图数、首引、图表文件和跨版本编号一致性另由总控核查。
 - `--json` 返回机器可读结果。查看 `blockers`、`warnings`、`slots`、`reference_record_issues` 和 `docx_format.objects`，不要只读取一行摘要。即使检查通过，仍需人工核验研究结论和逐页排版。

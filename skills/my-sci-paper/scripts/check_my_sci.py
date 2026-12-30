@@ -424,8 +424,13 @@ def audit_manuscript(path: Path, min_refs: int = 30, abs_min: int = 300, abs_max
                      *, mode: str = "final", strict: bool = False, blueprint: Path | None = None,
                      references: Path | None = None, equations: Path | None = None,
                      allow_keepnext: bool = False, recent_years: int = 5,
-                     min_recent_ratio: float = 0.50, ref_year: int | None = None) -> dict[str, Any]:
-    if mode not in {"draft", "final", "quick"} or min_refs < 0 or not 0 <= abs_min <= abs_max:
+                     min_recent_ratio: float = 0.50, ref_year: int | None = None,
+                     body_min: int | None = None, body_max: int | None = None) -> dict[str, Any]:
+    eff_body_min = 7500 if body_min is None else body_min
+    eff_body_max = 13500 if body_max is None else body_max
+    if (mode not in {"draft", "final", "quick"} or min_refs < 0
+            or not 0 <= abs_min <= abs_max or eff_body_min < 0 or eff_body_max < 0
+            or (eff_body_max > 0 and eff_body_min > eff_body_max)):
         raise ValueError("质检模式或字数、文献数范围无效")
     text = nfc(load_text(path))
     blockers: list[str] = []
@@ -462,10 +467,34 @@ def audit_manuscript(path: Path, min_refs: int = 30, abs_min: int = 300, abs_max
     if found_order != sorted_order:
         blockers.append(f"章节顺序错位：实际顺序为 {' → '.join(sorted_order)}")
 
-    # 3. Split body vs references
+    # 3. Split body vs references & compute chapter Hanzi length
     ref_pos = chapter_positions.get("参考文献")
     body_text = text[:ref_pos] if ref_pos is not None else text
     refs_text = text[ref_pos:] if ref_pos is not None else ""
+
+    chapter_hanzi: dict[str, int] = {}
+    ordered_ch = [n for n in sorted_order if n != "参考文献"]
+    for idx_ch, ch_name in enumerate(ordered_ch):
+        start_pos = chapter_positions[ch_name]
+        if idx_ch + 1 < len(ordered_ch):
+            end_pos = chapter_positions[ordered_ch[idx_ch + 1]]
+        else:
+            end_pos = ref_pos if ref_pos is not None else len(text)
+        chapter_hanzi[ch_name] = len(re.findall(r"[\u4e00-\u9fff]", text[start_pos:end_pos]))
+    ch1_pos = chapter_positions.get(ordered_ch[0], 0) if ordered_ch else 0
+    body_hanzi = len(re.findall(r"[\u4e00-\u9fff]", body_text[ch1_pos:]))
+    est_en_words_range = [round(body_hanzi / 1.8), round(body_hanzi / 1.6)]
+    if body_min is not None or body_max is not None or body_hanzi >= 500:
+        if eff_body_min > 0 and body_hanzi < eff_body_min:
+            warnings.append(
+                f"正文纯汉字 {body_hanzi} 字（估算英文约 {est_en_words_range[0]}–{est_en_words_range[1]} 词），"
+                f"低于建议下限 {eff_body_min} 字（可按目标期刊用 --body-min 调整）"
+            )
+        if eff_body_max > 0 and body_hanzi > eff_body_max:
+            warnings.append(
+                f"正文纯汉字 {body_hanzi} 字（估算英文约 {est_en_words_range[0]}–{est_en_words_range[1]} 词），"
+                f"超出建议上限 {eff_body_max} 字（IEEE 双栏建议 ≤11,000 字，Elsevier 长文可加 --body-max 15000）"
+            )
 
     cit = audit_citations(
         body_text, refs_text, min_refs=min_refs,
@@ -520,6 +549,8 @@ def audit_manuscript(path: Path, min_refs: int = 30, abs_min: int = 300, abs_max
         "file": str(path), "mode": mode, "strict": strict, "verdict": verdict,
         "allow_keepnext": is_word and allow_keepnext,
         "abstract_chars": abs_len, "abstract_range": [abs_min, abs_max],
+        "body_hanzi": body_hanzi, "body_range": [eff_body_min, eff_body_max],
+        "est_en_words_range": est_en_words_range, "chapter_hanzi": chapter_hanzi,
         "missing_chapters": missing_chapters, "chapters_in_order": found_order == sorted_order,
         "citations": cit, "reference_record_issues": evidence_issues,
         "reference_register_supplied": references is not None, "ch2_leak_warnings": ch2_leaks,
@@ -536,11 +567,14 @@ def render_md(rep: dict[str, Any]) -> str:
         f"（近 {cit['recent_cutoff_year']}+ 年 {cit['recent_count']}/{cit['ref_count']} = {cit['recent_ratio']:.1%}）"
         if cit["ref_count"] else ""
     )
+    en_lo, en_hi = rep["est_en_words_range"]
+    ch_summary = " / ".join(f"{k}:{v}" for k, v in rep["chapter_hanzi"].items())
     lines = [
         "# 五章稿件质检报告",
         f"- {rep['file']}  ({rep['mode']}, strict={rep['strict']})",
         f"- **{rep['verdict']}**",
-        f"- 摘要非空白字符 {rep['abstract_chars']}，参考文献 {cit['ref_count']} 篇{recent_note}",
+        f"- 摘要非空白字符 {rep['abstract_chars']}，正文纯汉字 {rep['body_hanzi']}（估算英文约 {en_lo}–{en_hi} 词），参考文献 {cit['ref_count']} 篇{recent_note}",
+        f"- 分章汉字：{ch_summary}" if ch_summary else "- 分章汉字：无",
         f"- 稿件占位 {rep['placeholders_count']} 处，蓝图许可 {len(rep['slots']['allowed'])} 处",
     ]
     doc = rep["docx_format"]
@@ -571,6 +605,8 @@ def main() -> int:
     parser.add_argument("--ref-year", type=int, default=None)
     parser.add_argument("--abs-min", type=int, default=300)
     parser.add_argument("--abs-max", type=int, default=400)
+    parser.add_argument("--body-min", type=int, default=None, help="Min Chinese body Hanzi (default 7500 when body>=500)")
+    parser.add_argument("--body-max", type=int, default=None, help="Max Chinese body Hanzi (default 13500 when body>=500)")
     parser.add_argument("--json", action="store_true", help="Output raw JSON")
     args = parser.parse_args()
     args_dict = vars(args).copy()
