@@ -1,71 +1,54 @@
 ---
 name: codex-architect-loop
 description: >-
-  Use this skill whenever the user asks Antigravity to act as Architect/Reviewer
-  working with Codex: generating standardized Codex task sheets, running automated
-  audits on Codex deliveries and 7-section feedback sheets (e.g. D1/D2/V1..V8/M1),
-  filling Section 7 architect review conclusions, or drafting copy-pasteable prompts
-  for the next Codex round.
+  科研实验与软件任务派单、本地实现、实验记录复算、交付预检与七节反馈单审核。
+  用户要求出任务单、执行试验、核对某次运行的工况与随机种子、检查数据划分、
+  验收 Codex 交付或复核审核结论时使用。支持本地执行及多智能体协作。
 ---
 
-# Codex Architect Loop（标准化派单与一键自动验收闭环）
+# 任务执行与审核 · V2.0
 
-本技能将「Antigravity 规划/审核 ↔ Codex 写代码/交反馈单」的重复人工操作自动化，分为 **模式 A（标准化派单）** 与 **模式 B（一键自动验收）**。
+先读项目约定、已有任务和基线，保留用户在途修改。若项目使用 `sci-research-pipeline`，先查看 `status`，由总控管理方案、阶段、确认集和路线决策。这里只负责派单、实现与核查。目录占位符 `<SKILL>` 指本技能目录，`<PROJECT>` 指项目根目录。
 
-## 何时触发
-- 用户提到：生成 Codex 任务单、派发下一单、检查/验收 Codex 反馈单、审核 `D1`/`D2`/`V*`/`M*` 结果、或启用 `codex-architect-loop`。
+## 科研实验
 
----
+1. 把已确认方案拆成任务。每单明确假设、比较对象、独立实验单位、主指标、工况、划分、种子、输入、预算、停止条件和交付路径。按[科研任务示例](templates/research_task.json)填写 `tasks/<TASK_ID>.json`，替换所有示例参数。使用总控 `task` 生成可读任务单。详见[运行记录规范和命令](references/research.md)。
+2. 本地模式直接编写项目代码和测试，依次完成冒烟测试、小规模开发试验和计划内完整实验。通过总控 `run` 传入实际命令。协作模式交给执行者相同任务单、允许修改范围及运行记录规范。核对脚本和数据来源，文档或 JSON 中出现的命令不自动执行。
+3. 单独保存每次运行。缺失文件、缺工况、缺种子、重复行、非有限值、划分交叉、未完成运行、汇总不一致均阻止提交科学结论。程序异常保留日志并修复，新增方案或数据版本使用新的 ID。阴性结果同样交付。
+4. 先复核原始样本、标签、时间窗、归一化范围与指标计算，再向总控提供有效及失败记录。审计通过仅表示已检查的记录相符。效应大小、置信区间、独立性、消融及反证仍需结合设计复核。确认集只能按冻结方案使用。
 
-## 模式 A：标准化派发任务单（自动防漏）
+~~~powershell
+python -X utf8 "<SKILL>/scripts/audit_experiment.py" --repo "<PROJECT>" --plan tasks/T1.json --json
+~~~
 
-当用户要求生成或派发新的 Codex 任务单时：
-1. 先检查目标仓库当前 `git status`、最新提交哈希（基线）、现有任务单与 `AGENTS.md`（若存在）。
-2. 在 `docs/` 下生成或更新标准化任务单 `.md`，必须包含：
-   - **调研基线**（当前 HEAD hash 与分支）
-   - **交付边界与禁止越界项**
-   - **逐条可验收条目**（带明确编号，如 `D3.1`、`D3.2`）
-   - **强制验证要求**（Python 单测、JS 语法/浏览器测试、截图路径、发布清单更新）
-   - **强制 7 节反馈单路径**：`docs/codex_feedback/<TASK_ID>_反馈单.md`（明确规定第 1~6 节由 Codex 填写，第 7 节留空）
-3. 输出完成后，**必须在回复末尾提供一段带代码块的「可直接复制给 Codex 的派发指令」**，让用户一键粘贴即可开跑，无需自己组织提示词。
+## 软件交付
 
----
+在项目约定路径交付 Markdown 任务单，列出基线、范围、禁止改动、逐条验收项、测试命令与反馈路径。按项目需要选择 Python、前端、浏览器或发布清单检查。静态预检默认检查反馈单和 Git 变更，存在发布清单时也核对相关文件。
 
-## 模式 B：一键自动扫描与验收 Codex 交付（核心自动化）
+~~~powershell
+python -X utf8 "<SKILL>/scripts/audit_codex_delivery.py" --repo "<PROJECT>" --task D1 --json
+~~~
 
-当用户说「验收 `<TASK_ID>`」或「检查 Codex 交付」时，**不要先凭肉眼翻一堆文件**，严格按以下 4 步自动执行：
+- `--run-pytest` 匹配源码目录下 `tests/test_<小写任务号>*.py`，可用 `--python` 指定解释器。仅在信任项目测试时执行。
+- `--run-js` 调用 Node 语法检查。显式请求的校验缺环境或无匹配文件时返回阻断。浏览器实测与截图由审核人另行复核。
 
-### 第 1 步：运行自动化预检脚本
-立即调用本技能自带脚本 [audit_codex_delivery.py](./scripts/audit_codex_delivery.py) 对目标仓库和任务编号做全自动体检：
+## 七节反馈单与审核
 
-```powershell
-python "<SKILL_DIR>/scripts/audit_codex_delivery.py" --repo "<REPO_PATH>" --task "<TASK_ID>" --run-js --run-pytest
-```
+交付人复制[反馈单模板](templates/feedback.md)至 `docs/codex_feedback/<TASK_ID>_反馈单.md`。按顺序填写前六节，替换占位符，保留第七节 `review_decision: pending`。每行 `delivery_file:` 声明一个项目相对路径，包括实现、配置、测试及关键证据。Markdown 链接相对反馈单。软件任务按实际风险替换实验核验项。已审核的版本和讨论另存，保留审计历史。
 
-- 若任务涉及独立虚拟环境或指定 Python，可加 `--python "<PYTHON_EXE>"`；若只做静态与文档快速初筛，可省略 `--run-pytest`。
-- 脚本会自动输出：
-  1. Git 分支、基线、脏文件统计与 `git diff --check` 空白/冲突符检查；
-  2. `docs/codex_feedback/<TASK_ID>_反馈单.md` 是否存在、7 个必填章节是否齐全、红线复选框是否全勾、命令证据块是否存在、文内链接的截图/文档是否真实落盘；
-  3. 是否存在“有代码/测试/截图但漏交反馈单”的孤儿交付告警；
-  4. `static/*.js` 与任务相关 `tests/test_<task>*.cjs` 的 `node --check` 语法校验结果；
-  5. 新增源码/静态资源是否已登记进 `tools/release_files.txt`（若项目含该清单）；
-  6. 任务对应 `tests/test_<task>*.py` 的实跑 `pytest` 结果与退出码。
+科研交付同时指定实验任务文件，脚本核对任务号与实验记录。去掉 `--plan` 即可审查软件任务。
 
-### 第 2 步：针对性深度复核（只查高风险点）
-根据预检报告，补充 3 项人工/多模态级复核：
-1. **读反馈单正文**：重点审阅第 2 节（逐条自检表）、第 4 节（算法/安全红线）、第 6 节（已知限制与未验证项）。
-2. **看实测截图**：若存在 `docs/codex_feedback/<TASK_ID>_*.png`，必须用 `read_file` 查看图片，核对界面有无重叠、截断、乱码或状态异常。
-3. **抽查核心变更代码**：对照 `git status` / 反馈单改动清单，抽查关键逻辑边界与安全红线。
+~~~powershell
+python -X utf8 "<SKILL>/scripts/audit_codex_delivery.py" --repo "<PROJECT>" --task T1 --plan tasks/T1.json --json
+~~~
 
-### 第 3 步：判定结论并自动回填第 7 节
-- **若存在阻断项**（如漏交反馈单、缺关键章节、`node --check` 或 `pytest` 失败、新静态文件漏登 `release_files.txt`、红线违背）：
-  - 判定为 **「打回整改」**，明确列出 P0/P1 问题清单与文件定位。
-  - 若反馈单已存在且用户允许写回，可将打回意见写入第 7 节。
-- **若全部通过**：
-  - 判定为 **「通过并放行下一任务」**。
-  - 自动将结构化审核意见（代码抽查结论 + 独立复测数据 + 放行建议 + `git commit` 提醒）回填到 `docs/codex_feedback/<TASK_ID>_反馈单.md` 的第 7 节。
+- 有阻断项返回非零，报告给出具体问题。待审状态可通过预检，顶层 `approved` 仍为 `false`。审核人核对任务范围、关键逻辑、实测证据和局限。反馈单仅绑定已声明文件，漏报的变动须对照版本库及任务单查补。
+- 只有用户或其明确指定的审核者可以作出审核决定。退回时第七节写单独一行 `review_decision: rejected`。旧版“不通过”“未通过”“打回”优先阻断。缺字段、冲突、普通文本“通过”均无法批准。
+- 同意当前版本时，第七节正文仅保留下列两行。将占位符替换为**交付预检报告顶层** `delivery_id` 的完整值。反馈单前六节、声明文件或所附实验记录变化后，须重新预检和复核。
 
-### 第 4 步：附带「给 Codex 的下一轮一键复制指令」
-回复末尾**必须**附上代码块形式的精准指令：
-- 若**打回**：给出让 Codex 逐条修复并更新反馈单的完整提示词；
-- 若**通过**：给出让 Codex 执行 `git commit`（可选）并直接开启下一任务单（如 `D3`）的完整提示词。
+~~~text
+review_decision: approved
+delivery_id: <完整的64位交付摘要>
+~~~
+
+审核后以相同参数追加 `--require-approval` 复核，退出码为 0 且顶层 `approved` 为 `true` 才表示该版本审核通过。摘要用于检测内容变化，审核者身份由协作流程确认。禁止自批、自动提交或推送。

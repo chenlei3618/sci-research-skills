@@ -7,6 +7,7 @@ Zero external dependencies (Python 3 standard library only).
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -17,6 +18,11 @@ import tempfile
 import time
 from pathlib import Path
 from typing import Any
+
+if __package__:
+    from .audit_experiment import audit_experiment, file_digest, valid_id
+else:
+    from audit_experiment import audit_experiment, file_digest, valid_id
 
 
 REQUIRED_SECTION_PATTERNS = [
@@ -45,7 +51,7 @@ def run_cmd(cmd: list[str], cwd: Path, timeout: int = 180) -> dict[str, Any]:
         return {
             "cmd": " ".join(cmd),
             "returncode": proc.returncode,
-            "stdout": proc.stdout.strip(),
+            "stdout": proc.stdout.rstrip(),
             "stderr": proc.stderr.strip(),
             "duration_s": round(time.monotonic() - start, 2),
         }
@@ -69,7 +75,6 @@ def run_cmd(cmd: list[str], cwd: Path, timeout: int = 180) -> dict[str, Any]:
 
 def detect_source_dir(repo: Path) -> Path:
     candidates = [
-        repo / "通海管路系统声学状态评价系统-source" / "source",
         repo / "source",
         repo / "src",
         repo,
@@ -86,8 +91,9 @@ def audit_git(repo: Path) -> dict[str, Any]:
 
     branch = run_cmd(["git", "rev-parse", "--abbrev-ref", "HEAD"], repo)
     head = run_cmd(["git", "log", "-1", "--oneline"], repo)
-    status = run_cmd(["git", "-c", "core.quotepath=false", "status", "--porcelain"], repo)
+    status = run_cmd(["git", "-c", "core.quotepath=false", "status", "--porcelain", "-uall"], repo)
     diff_check = run_cmd(["git", "-c", "core.safecrlf=false", "diff", "--check", "--", "."], repo)
+    staged = run_cmd(["git", "-c", "core.safecrlf=false", "diff", "--cached", "--check", "--", "."], repo)
 
     lines = [ln for ln in status["stdout"].splitlines() if ln.strip()]
     modified, untracked, deleted, other = [], [], [], []
@@ -113,8 +119,10 @@ def audit_git(repo: Path) -> dict[str, Any]:
         "deleted_count": len(deleted),
         "modified_sample": modified[:20],
         "untracked_sample": untracked[:20],
-        "diff_check_ok": diff_check["returncode"] == 0,
-        "diff_check_output": diff_check["stdout"][:600] if diff_check["returncode"] != 0 else "",
+        "dirty_paths": modified + untracked,
+        "diff_check_ok": all(c["returncode"] == 0 for c in (diff_check, staged, status)),
+        "diff_check_output": "\n".join(c["stdout"] or c["stderr"] for c in (diff_check, staged, status)
+                                         if c["returncode"] != 0)[:600],
     }
 
 
@@ -129,7 +137,25 @@ def extract_section(text: str, sec_num: int) -> str:
     return text[m.end() : end].strip()
 
 
-def audit_feedback(repo: Path, task_id: str) -> dict[str, Any]:
+def parse_review(section: str) -> tuple[str, str]:
+    """Treat legacy rejections conservatively. Never infer approval from prose."""
+    if re.search(r"不通过|未通过|打回|驳回|拒绝|退回|否决", section):
+        return "rejected", ""
+    fields = {}
+    for line in section.splitlines():
+        if not line.strip():
+            continue
+        match = re.fullmatch(r"(review_decision|delivery_id):[ \t]*(\S+)", line.strip())
+        if not match or match[1] in fields:
+            return "invalid", ""
+        fields[match[1]] = match[2]
+    decision = fields.get("review_decision")
+    if decision not in ("approved", "pending", "rejected"):
+        return "invalid", ""
+    return decision, fields.get("delivery_id", "")
+
+
+def audit_feedback(repo: Path, task_id: str, experiment_id: str | None = None) -> dict[str, Any]:
     fb_dir = repo / "docs" / "codex_feedback"
     task_upper = task_id.upper()
     task_lower = task_id.lower()
@@ -145,6 +171,8 @@ def audit_feedback(repo: Path, task_id: str) -> dict[str, Any]:
         "section4_unchecked": 0,
         "section5_code_blocks": 0,
         "section7_status": "missing",
+        "delivery_id": None,
+        "files": {},
         "broken_links": [],
         "valid_links": [],
         "blockers": [],
@@ -169,40 +197,76 @@ def audit_feedback(repo: Path, task_id: str) -> dict[str, Any]:
 
     result["exists"] = True
     result["expected_file"] = str(fb_file)
-    text = fb_file.read_text(encoding="utf-8", errors="replace")
-    result["size_bytes"] = fb_file.stat().st_size
+    try:
+        fb_file.resolve().relative_to(repo.resolve())
+        text = fb_file.read_text(encoding="utf-8-sig")
+        result["size_bytes"] = fb_file.stat().st_size
+    except (OSError, RuntimeError, ValueError) as exc:
+        result["blockers"].append(f"反馈单读取失败 ({exc})")
+        return result
 
+    # Fenced command examples cannot supply the actual review fields or headings.
+    masked = re.sub(r"(?ms)^(\x60{3,}|~{3,})[^\n]*\n.*?^\1[ \t]*$", lambda m: " " * len(m[0]), text)
     for num, label, pat in REQUIRED_SECTION_PATTERNS:
-        if not pat.search(text):
+        if not pat.search(masked):
             result["missing_sections"].append(f"第{num}节({label})")
 
     if result["missing_sections"]:
         result["blockers"].append("反馈单缺少必填章节：" + "、".join(result["missing_sections"]))
 
-    sec4 = extract_section(text, 4)
+    headings = list(re.finditer(r"^##[ \t]*(\d+)[.、 \t].*$", masked, re.M))
+    if [m[1] for m in headings] != list("1234567"):
+        result["blockers"].append("第 1 至 7 节须按顺序且各出现一次")
+        return result
+    for section in (1, 2, 3, 6):
+        if not text[headings[section - 1].end():headings[section].start()].strip():
+            result["blockers"].append(f"第 {section} 节为空")
+    sec4 = extract_section(masked, 4)
     result["section4_checked"] = len(re.findall(r"-\s*\[[xX]\]", sec4))
     result["section4_unchecked"] = len(re.findall(r"-\s*\[\s\]", sec4))
+    if not result["section4_checked"]:
+        result["blockers"].append("第4节没有已核验事项")
     if result["section4_unchecked"] > 0:
         result["blockers"].append(f"第4节存在 {result['section4_unchecked']} 项未勾选的红线核验项")
 
-    sec5 = extract_section(text, 5)
-    result["section5_code_blocks"] = len(re.findall(r"```", sec5)) // 2
+    sec5 = text[headings[4].end():headings[5].start()]
+    blocks = re.findall(r"(?ms)^(\x60{3,}|~{3,})[^\n]*\n(.*?)^\1[ \t]*$", sec5)
+    result["section5_code_blocks"] = sum(bool(body.strip()) for _, body in blocks)
     if result["section5_code_blocks"] == 0:
         result["blockers"].append("第5节缺少实测验证命令代码块")
 
-    sec7 = extract_section(text, 7)
-    if not sec7 or "留空" in sec7 and len(sec7) < 80:
-        result["section7_status"] = "pending_architect_review"
-    elif "通过" in sec7:
-        result["section7_status"] = "approved"
-    elif "打回" in sec7 or "不通过" in sec7:
-        result["section7_status"] = "rejected"
-    else:
-        result["section7_status"] = "filled_other"
+    revision = text[:headings[6].start()]
+    if re.search(r"<(?:TASK_ID|编号|要求|完成、失败或未验证|日志或运行 ID|运行的真实命令|退出码、关键输出和对应证据路径)>", revision):
+        result["blockers"].append("反馈单含未替换的模板字段")
+    decision, reviewed_id = parse_review(text[headings[6].end():])
+    if re.search(r"不通过|未通过|打回|驳回|拒绝|退回|否决", headings[6][0]):
+        decision = "rejected"
+    files = result["files"]
+    for raw in re.findall(r"^delivery_file:[ \t]*(.+)$", masked[:headings[6].start()], re.M):
+        try:
+            material = (repo / raw.strip()).resolve()
+            name = material.relative_to(repo.resolve()).as_posix()
+            if Path(raw.strip()).anchor or material == fb_file.resolve():
+                raise ValueError("use a project-relative path to the delivered file")
+            files[name] = file_digest(material)
+        except (ValueError, OSError, RuntimeError) as exc:
+            result["blockers"].append(f"无效交付文件 {raw} ({exc})")
+    payload = json.dumps([task_id, revision, files, experiment_id], sort_keys=True).encode("utf-8")
+    fingerprint = hashlib.sha256(payload).hexdigest()
+    result["delivery_id"] = fingerprint
+    if decision == "approved":
+        if not (files or experiment_id):
+            decision = "invalid"
+            result["blockers"].append("未声明交付文件或有效实验任务，无法绑定审核版本")
+        elif reviewed_id != fingerprint:
+            decision = "stale"
+            result["blockers"].append("审核版本与当前交付内容不匹配，需重新审核")
+    if decision in ("rejected", "invalid"):
+        result["blockers"].append("第7节审核未通过或结论无效。请使用独立 review_decision 字段")
+    result["section7_status"] = decision
 
     # Check relative markdown links (strip fenced & inline code first)
-    cleaned = re.sub(r"```[\s\S]*?```", "", text)
-    cleaned = re.sub(r"`[^`]+`", "", cleaned)
+    cleaned = re.sub(r"`[^`]+`", "", masked)
     link_re = re.compile(r"\[[^\]]+\]\(([^)\s]+)\)")
     for raw_target in link_re.findall(cleaned):
         target = raw_target.strip().split("#")[0]
@@ -239,14 +303,15 @@ def audit_release_manifest(source_dir: Path, git_info: dict[str, Any], repo: Pat
         rel_source = ""
 
     missing_from_manifest: list[str] = []
-    relevant_prefixes = ("backend/", "analysis_core/", "agent_module/", "static/", "pump_ml/", "tests/")
-    for raw_path in git_info.get("untracked_sample", []) + git_info.get("modified_sample", []):
+    for raw_path in git_info.get("dirty_paths", []):
         norm = raw_path.replace("\\", "/")
-        if rel_source and norm.startswith(rel_source + "/"):
+        if rel_source not in ("", "."):
+            if not norm.startswith(rel_source + "/"):
+                continue
             sub = norm[len(rel_source) + 1 :]
         else:
             sub = norm
-        if sub.startswith(relevant_prefixes) and Path(sub).suffix.lower() in {".py", ".js", ".css", ".cjs", ".html"}:
+        if Path(sub).suffix.lower() in {".py", ".js", ".css", ".cjs", ".html"}:
             if sub not in entries:
                 missing_from_manifest.append(sub)
 
@@ -290,22 +355,18 @@ def resolve_python_for_pytest(repo: Path, source_dir: Path, explicit: str | None
     candidates: list[Path] = [
         source_dir / ".venv" / "Scripts" / "python.exe",
         repo / ".venv" / "Scripts" / "python.exe",
+        source_dir / ".venv" / "bin" / "python",
+        repo / ".venv" / "bin" / "python",
     ]
-    tmp_root = Path(os.environ.get("TEMP") or os.environ.get("TMP") or "")
-    if tmp_root.is_dir():
-        for d in sorted(tmp_root.glob("pump-*"), key=lambda p: p.stat().st_mtime, reverse=True):
-            candidates.append(d / "Scripts" / "python.exe")
     candidates.append(Path(sys.executable))
 
-    need_fastapi = (source_dir / "backend").is_dir()
-    check_expr = "import pytest, fastapi" if need_fastapi else "import pytest"
     seen: set[str] = set()
     for c in candidates:
         key = str(c).lower()
         if key in seen or not c.is_file():
             continue
         seen.add(key)
-        probe = run_cmd([str(c), "-c", check_expr], source_dir, timeout=15)
+        probe = run_cmd([str(c), "-c", "import pytest"], source_dir, timeout=15)
         if probe["returncode"] == 0:
             return str(c)
     return sys.executable
@@ -359,6 +420,8 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"- **仓库路径**：`{report['repo']}`",
         f"- **源码目录**：`{report['source_dir']}`",
         f"- **综合预检结论**：**{report['verdict']}**",
+        f"- **交付版本**：{report['delivery_id']}",
+        f"- **允许放行**：{report['approved']}",
         "",
     ]
 
@@ -367,6 +430,11 @@ def render_markdown(report: dict[str, Any]) -> str:
         for b in report["blockers"]:
             lines.append(f"- [阻断] {b}")
         lines.append("")
+
+    experiment = report.get("experiment")
+    if experiment:
+        lines.extend(["## 实验记录复核", f"- 已完成运行 {experiment['run_ids']}",
+                      f"- 汇总复算通过 {experiment['passed']}", ""])
 
     g = report["git"]
     if g.get("is_git_repo"):
@@ -439,6 +507,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Automated pre-audit for Codex delivery.")
     parser.add_argument("--repo", required=True, help="Repository root path")
     parser.add_argument("--task", required=True, help="Task ID, e.g., D1, D2, M1, V8")
+    parser.add_argument("--plan", type=Path, help="Also audit the scientific task JSON in this project")
+    parser.add_argument("--require-approval", action="store_true", help="Require a version-matched approved review")
     parser.add_argument("--python", default=None, help="Optional Python executable for pytest")
     parser.add_argument("--run-js", action="store_true", help="Run node --check on static/*.js and task *.cjs")
     parser.add_argument("--run-pytest", action="store_true", help="Run pytest on tests/test_<task>*.py")
@@ -446,15 +516,24 @@ def main() -> int:
     args = parser.parse_args()
 
     repo = Path(args.repo).resolve()
+    if not valid_id(args.task) or not repo.is_dir():
+        parser.error("Provide an existing repository and a 1-80 character task ID using letters, digits, _ or -")
     source_dir = detect_source_dir(repo)
 
     git_info = audit_git(repo)
-    fb_info = audit_feedback(repo, args.task)
-    rm_info = audit_release_manifest(source_dir, git_info, repo)
+    experiment = audit_experiment(repo, args.plan) if args.plan else None
+    fb_info = audit_feedback(repo, args.task, experiment["delivery_id"] if experiment else None)
+    rm_info = {"checked": False} if experiment else audit_release_manifest(source_dir, git_info, repo)
     js_info = audit_js_syntax(source_dir, args.task) if args.run_js else {"ran": False}
     pt_info = audit_pytest(repo, source_dir, args.task, args.python) if args.run_pytest else None
 
     blockers = list(fb_info.get("blockers", []))
+    if experiment:
+        blockers.extend(experiment["blockers"])
+        if experiment["task_id"] != args.task:
+            blockers.append("实验计划 task_id 与反馈单任务号不匹配")
+    if args.require_approval and fb_info["section7_status"] != "approved":
+        blockers.append("缺少当前交付版本的正式批准")
     if git_info.get("is_git_repo") and not git_info.get("diff_check_ok", True):
         blockers.append("git diff --check 未通过（存在尾随空白或冲突标记）")
     if rm_info.get("checked") and rm_info.get("missing_from_manifest"):
@@ -462,17 +541,29 @@ def main() -> int:
             f"release_files.txt 漏登 {len(rm_info['missing_from_manifest'])} 个源码/静态/测试文件："
             + ", ".join(rm_info["missing_from_manifest"][:8])
         )
+    if args.run_js and not js_info.get("checked_count"):
+        blockers.append("请求的 JS 语法检查未执行或无匹配文件")
     if js_info.get("ran") and js_info.get("failed_count", 0) > 0:
         blockers.append(f"JS 语法校验失败 {js_info['failed_count']} 个文件")
+    if args.run_pytest and not pt_info.get("ran"):
+        blockers.append(f"请求的 pytest 专项测试未执行（{pt_info['reason']}）")
     if pt_info and pt_info.get("ran") and not pt_info.get("passed"):
         blockers.append(f"Pytest 专项测试失败（退出码 {pt_info['returncode']}）")
 
-    verdict = "预检通过（可进入人工深度复核与放行）" if not blockers else f"发现 {len(blockers)} 项阻断/待补齐问题"
+    approved = not blockers and fb_info["section7_status"] == "approved"
+    verdict = "预检通过，审核待定"
+    if approved:
+        verdict = "预检通过，当前交付版本已获批准"
+    elif blockers:
+        verdict = f"发现 {len(blockers)} 项阻断/待补齐问题"
 
     report = {
         "repo": str(repo),
         "source_dir": str(source_dir),
         "task": args.task,
+        "delivery_id": fb_info["delivery_id"],
+        "approved": approved,
+        "experiment": experiment,
         "verdict": verdict,
         "blockers": blockers,
         "git": git_info,

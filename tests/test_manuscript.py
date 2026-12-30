@@ -1,0 +1,161 @@
+"""Synthetic audit samples. These records are for testing, not manuscript sources."""
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from xml.sax.saxutils import escape
+from zipfile import ZipFile
+
+SCRIPT = Path(__file__).resolve().parents[1] / "skills/my-sci-paper/scripts/check_my_sci.py"
+
+
+def manuscript(slot="", citations=False):
+    """Minimal five-chapter fixture. Use --min-refs 0 with citations=False."""
+    cite = "此处为引文验证测试[1]。" if citations else "测试引言"
+    ref = "[1] TEST AUTHOR. Synthetic audit fixture. 2025." if citations else ""
+    return (
+        "摘要：" + "测试" * 160 + "\n关键词：测试\n"
+        f"1 引言\n{cite}\n2 研究方法\n{slot}\n3 试验介绍\n模拟\n"
+        f"4 结果与讨论\n无实测数据\n5 总结\n测试\n参考文献\n{ref}\n"
+    )
+
+
+def reference_record():
+    return {"references": [{
+        "number": 1, "authors": "TEST AUTHOR", "year": 2025,
+        "title": "Synthetic audit fixture", "url": "https://example.org/audit",
+        "claim": "此处为引文验证测试", "verified": True,
+    }]}
+
+
+
+def word_fixture(path, *, table_text="", embed=False, target="embeddings/eq.bin", body=""):
+    """Build package fragments for parser tests, not a document to open in Office."""
+    w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    r = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    o = "urn:schemas-microsoft-com:office:office"
+    ps = "".join(f"<w:p><w:r><w:t>{escape(s)}</w:t></w:r></w:p>" for s in manuscript(body).splitlines())
+    ps += (
+        '<w:p><w:pPr><w:keepNext/></w:pPr><w:r><w:t>图 1 示例</w:t></w:r></w:p>'
+        '<w:p><w:pPr><w:keepNext w:val="0"/></w:pPr><w:r><w:t>图 2 示例</w:t></w:r></w:p>'
+    )
+    if table_text:
+        ps += f"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>{escape(table_text)}</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"
+    if embed:
+        ps += '<w:p><w:r><w:object><o:OLEObject Type="Embed" ProgID="Equation.DSMT4" r:id="rId3"/></w:object></w:r></w:p>'
+    with ZipFile(path, "w") as archive:
+        archive.writestr("word/document.xml", f'<w:document xmlns:w="{w}" xmlns:r="{r}" xmlns:o="{o}"><w:body>{ps}</w:body></w:document>')
+        if embed:
+            archive.writestr("word/_rels/document.xml.rels", f'<Relationships><Relationship Id="rId3" Type="{r}/oleObject" Target="{target}"/></Relationships>')
+            archive.writestr("word/embeddings/eq.bin", bytes.fromhex("D0CF11E0A1B11AE1") + bytes(504))
+
+
+class TestManuscript(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name)
+        self.paper = self.root / "合稿.md"
+        self.paper.write_text(manuscript(), encoding="utf-8")
+        self.blueprint = self.save("blueprint", {"assets": [
+            {"id": "framework", "kind": "method", "number": 1, "title_zh": "总体框架"},
+            {"id": "accuracy", "kind": "result", "number": 2},
+            {"id": "summary", "kind": "table", "number": 1},
+        ]})
+
+    def save(self, stem, content):
+        path = self.root / (stem + ".json")
+        path.write_text(json.dumps(content, ensure_ascii=False), encoding="utf-8-sig")
+        return path
+
+    def audit(self, *args, status=0):
+        proc = subprocess.run([sys.executable, "-X", "utf8", str(SCRIPT), str(self.paper), "--min-refs", "0", "--json", *map(str, args)],
+                              capture_output=True, encoding="utf-8")
+        self.assertEqual(proc.returncode, status, proc.stderr + proc.stdout[:900])
+        return json.loads(proc.stdout)
+
+    def test_strict_real_parameter_not_generic_words(self):
+        self.paper.write_text(manuscript("本文使用训练集拟合模型。验证集用于选模。"), encoding="utf-8")
+        self.assertFalse(self.audit("--strict")["warnings"])
+        self.paper.write_text(manuscript("学习率设为 0.001"), encoding="utf-8")
+        self.assertTrue(self.audit()["warnings"])
+        self.assertTrue(self.audit("--strict", status=1)["blockers"])
+
+    def test_known_placeholders_only_in_draft(self):
+        for slot in ("[[FIG:framework]]", "[待插入最终框图｜图 1｜总体框架]", "[待插入最终框图｜图 1]"):
+            with self.subTest(slot=slot):
+                self.paper.write_text(manuscript(slot), encoding="utf-8")
+                self.assertEqual(self.audit("--mode", "draft", "--blueprint", self.blueprint)["slots"]["allowed"], ["framework"])
+                self.assertEqual(self.audit("--blueprint", self.blueprint, status=1)["placeholders_count"], 1)
+                self.audit("--mode", "draft", status=1)
+
+    def test_reject_unknown_duplicate_wrong_kind_and_long_todo(self):
+        for slot in ("[[FIG:framework]]\n[[FIG:framework]]", "[[FIG:accuracy]]", "[[TAB:summary]]",
+                     "[[FIG framework]]", "[[FIG：framework]]", "[[FIG:framework]", "[[REF:framework]]",
+                     "[[FIG:summary]]", "[[FIG:absent]]", "段内 [[FIG:framework]]", "[待补材料｜试验台]",
+                     "[待插入最终框图｜图 1｜名称不符]", "[待插入最终框图｜图 3｜" + "标题" * 50 + "]"):
+            with self.subTest(slot=slot):
+                self.paper.write_text(manuscript(slot), encoding="utf-8")
+                self.assertTrue(self.audit("--mode", "draft", "--blueprint", self.blueprint, status=1)["slots"]["invalid"])
+
+    def test_reference_evidence(self):
+        self.paper.write_text(manuscript(citations=True), encoding="utf-8")
+        self.assertTrue(self.audit(status=1)["reference_record_issues"])
+        self.audit("--mode", "draft")
+        self.audit("--mode", "draft", "--strict", status=1)
+        self.audit("--references", self.save("sources", reference_record()), "--strict")
+        for field, value in (("claim", "不匹配"), ("verified", "true"), ("authors", ""), ("authors", "<作者列表>"), ("number", 3),
+                             ("year", 2000), ("url", "example.org"), ("title", "其他题名")):
+            record = reference_record()
+            record["references"][0][field] = value
+            self.audit("--references", self.save("sources", record), status=1)
+
+    def test_reference_numbering_duplicates(self):
+        self.paper.write_text(manuscript(citations=True) + "[1] duplicate", encoding="utf-8")
+        self.assertTrue(self.audit("--mode", "draft", status=1)["citations"]["issues"])
+
+    def test_keepnext_warning_opt_out_and_word_table_text_scanned(self):
+        self.paper = self.root / "test.docx"
+        word_fixture(self.paper, body="DSMT4 不是对象")
+        r_default = self.audit()
+        self.assertEqual(r_default["docx_format"]["keep_next_figtab"], 1)
+        self.assertTrue(any("keepNext" in w for w in r_default["warnings"]))
+        self.audit("--strict", status=1)
+        r = self.audit("--strict", "--allow-keepnext")
+        self.assertEqual(r["docx_format"]["keep_next_figtab"], 1)
+        self.assertEqual(r["docx_format"]["dsmt4_count"], 0)
+        word_fixture(self.paper, table_text="【待核实来源】")
+        self.assertEqual(self.audit(status=1)["placeholders_count"], 1)
+
+    def test_native_formula_link_and_source_mapping(self):
+        self.paper = self.root / "test.docx"
+        manifest = self.save("eq", {"equations": [{"rid": "rId3", "tex": "x", "reviewed": True}]})
+        word_fixture(self.paper, embed=True)
+        self.audit(status=1)
+        self.assertEqual(self.audit("--equations", manifest, "--strict", "--allow-keepnext")["docx_format"]["dsmt4_count"], 1)
+        self.audit("--equations", self.save("bad", {"equations": []}), status=1)
+        word_fixture(self.paper, embed=True, target="embeddings/missing.bin")
+        self.assertTrue(self.audit("--equations", manifest, status=1)["docx_format"]["issues"])
+
+    def test_quick_mode_and_garbled_math_chars(self):
+        self.paper = self.root / "quick.docx"
+        word_fixture(self.paper, embed=True, body="此处含未入公式字符 𝓜 和 ≜。")
+        r = self.audit("--mode", "quick")
+        self.assertFalse(r["blockers"])
+        self.assertEqual(r["docx_format"]["dsmt4_count"], 1)
+        self.assertIn("𝓜", r["docx_format"]["bad_chars"])
+        self.assertIn("≜", r["docx_format"]["bad_chars"])
+        self.assertTrue(any("生僻数学字符" in w for w in r["warnings"]))
+
+    def test_malformed_input(self):
+        self.audit("--blueprint", self.save("bad", {}), status=2)
+        self.audit("--references", self.root / "missing.json", status=2)
+        self.paper = self.root / "broken.docx"
+        self.paper.write_bytes(b"not-a-zip")
+        self.audit(status=2)
+
+
+if __name__ == "__main__":
+    unittest.main()

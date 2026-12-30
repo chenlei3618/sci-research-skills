@@ -1,28 +1,22 @@
 #!/usr/bin/env python3
-"""Automated quality checker for the author's 5-chapter SCI manuscript.
+"""Offline structural and evidence-record checks for a five-chapter Chinese manuscript.
 
-Supports both Markdown/text (.md, .txt) and Word (.docx) using Python 3 stdlib only.
-Checks:
-1. Chinese abstract length (300-400 Chinese chars / non-whitespace chars).
-2. Presence & order of the 5 chapters + References.
-3. Total reference count >= 30 (configurable via --min-refs).
-4. In-text citation numbering strictly sequential ([1], [2], [3]...) on first appearance,
-   with no missing/out-of-range references.
-5. Chapter 2 purity check (flags concrete experimental/hyperparameter leakage into Method).
-6. Unresolved placeholder markers ([待核实...], [待补...], 【待补...】).
+An exit code of zero says only that the selected checks passed. It does not
+verify the publication, render Word, or open a MathType object.
 """
-
 from __future__ import annotations
 
 import argparse
 import json
+import posixpath
 import re
 import sys
-import unicodedata
 import xml.etree.ElementTree as ET
 import zipfile
+from collections import Counter
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 
 CHAPTER_PATTERNS = [
@@ -34,11 +28,14 @@ CHAPTER_PATTERNS = [
     ("参考文献", re.compile(r"^(?:#{1,3}\s*)?参考文献\s*$", re.M)),
 ]
 
-CH2_LEAK_KEYWORDS = [
-    "learning rate", "学习率", "batch size", "批大小", "epoch", "迭代次数",
-    "PyTorch", "TensorFlow", "RTX", "GPU", "NVIDIA", "采样率", "Hz",
-    "训练集", "验证集", "测试集", "Adam", "AdamW",
-]
+# General terms like "training set" and "Hz" describe algorithms too.
+# Only flag a concrete configuration in the vicinity of a cue.
+SETTING = re.compile(
+    r"(?:学习率|learning rate|batch size|批大小|训练轮数|采样率|迭代次数)"
+    r"[ \t]*(?:为|取|设置为|设为|采用|=|:|：|of)?[ \t]*\d+(?:\.\d+)?"
+    r"|(?:RTX|GTX|NVIDIA|TensorFlow|PyTorch)\s*[A-Za-z ]{0,14}\d+"
+    r"|\d+\s*(?:epochs?\b|轮训练)|(?:训练集|验证集|测试集)[^\n。]{0,8}\d+\s*[%％]", re.I
+)
 
 INTERNAL_TAG_RE = re.compile(r"(?:V\d+-EXP\d+|V\d+\s*机制|创新点[一二三四1-4])", re.I)
 
@@ -47,90 +44,183 @@ THESIS_OR_AI_PHRASES = [
     "综上所述", "具有重要意义", "提供有力支撑", "全面验证了优越性",
 ]
 
+# Detect replacement chars, square boxes, combining diacritics, and rare Unicode math symbols
+# that typically indicate formulas missed during MathType conversion.
+GARBLED_MATH_RE = re.compile(r"[\ufffd\u25a1\u0300-\u036f\U0001D400-\U0001D7FF\u2208\u2211\u221a\u2225\u225c]")
 
-def audit_docx_formatting(path: Path) -> dict[str, Any]:
-    """Audit Word-specific quality: native MathType OLE, garbled Unicode, keepNext black dots."""
-    ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
-    with zipfile.ZipFile(path, "r") as zf:
-        names = zf.namelist()
-        ole_files = [n for n in names if n.startswith("word/embeddings/")]
-        xml_bytes = zf.read("word/document.xml")
-    xml_str = xml_bytes.decode("utf-8", errors="replace")
-    dsmt4_count = xml_str.count("DSMT4")
-    has_tex_err = ("TeX translation failed" in xml_str) or ("Tex translation failed" in xml_str)
 
-    root = ET.fromstring(xml_bytes)
-    bad_chars: dict[str, int] = {}
-    keep_next_figtab = 0
-    fullwidth_spaces = 0
-    leftover_tex = 0
-    raw_md = 0
+W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+O = "{urn:schemas-microsoft-com:office:office}"
+R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+OMML = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
+CFB_MAGIC = bytes.fromhex("D0CF11E0A1B11AE1")
+SLOT = re.compile(
+    r"\[\[[ \t]*(?:FIG|TAB|REF)\b[^\n\]]*(?:\]\]?|$)"
+    r"|[\[【][ \t]*(?:待核|待补|待插|待绘|待查|待替换|待\s*Codex|TODO|TBD)[^\]】\n]*(?:[\]】]|$)",
+    re.I | re.M,
+)
+LEGACY = re.compile(
+    r"[\[【]\s*待插入最终框图\s*[｜|]\s*图\s*(\d+)\s*(?:[｜|]\s*([^\]】]*))?[\]】]"
+)
 
-    for pr in root.findall(".//w:body/w:p", ns):
-        txt = "".join(t.text for t in pr.findall(".//w:t", ns) if t.text)
-        fullwidth_spaces += txt.count("\u3000")
-        for ch in txt:
-            cp = ord(ch)
-            cat = unicodedata.category(ch)
-            if cp > 0xFFFF or cat.startswith("M") or ch in "ℝ≜‖√∈Σ":
-                bad_chars[f"{ch}(U+{cp:04X})"] = bad_chars.get(f"{ch}(U+{cp:04X})", 0) + 1
-        if "$" in txt or r"\[" in txt or r"\]" in txt:
-            leftover_tex += 1
-        if any(tok in txt for tok in ("**", "_{", "^{", "!!")) or re.search(r"\*[A-Za-z]", txt):
-            raw_md += 1
-        pPr = pr.find("w:pPr", ns)
-        if pPr is not None and pPr.find("w:keepNext", ns) is not None:
-            if not txt.strip() or txt.lstrip().startswith(("图 ", "表 ", "Fig.", "Table")):
-                keep_next_figtab += 1
 
-    issues: list[str] = []
-    if dsmt4_count == 0:
-        issues.append("Word 稿件未检测到原生 MathType (Equation.DSMT4) 公式对象")
-    if has_tex_err:
-        issues.append("检测到 MathType 转换失败残余（TeX translation failed）")
-    if leftover_tex > 0:
-        issues.append(f"正文残留未转换的 LaTeX 定界符（$/\\[）共 {leftover_tex} 段")
-    if raw_md > 0:
-        issues.append(f"正文残留未解析的 Markdown 标记（**/_{{/^{{/!!）共 {raw_md} 段")
-    if bad_chars:
-        sample = ", ".join(f"{k}×{v}" for k, v in list(bad_chars.items())[:8])
-        issues.append(f"正文存在易乱码/宋体缺字的生僻数学 Unicode 字符（应入 MathType）：{sample}")
-    if keep_next_figtab > 0:
-        issues.append(f"图片/表题段落存在 {keep_next_figtab} 处 keepNext（Word 左侧会显示小黑点 ■）")
-    if fullwidth_spaces > 0:
-        issues.append(f"正文/标题存在 {fullwidth_spaces} 处全角空格 U+3000（Word 视图会显示空心方框 □，应改用半角双空格）")
+def records(path: Path, key: str) -> list[dict]:
+    obj = json.loads(path.read_text(encoding="utf-8-sig"))
+    rows = obj.get(key) if isinstance(obj, dict) else None
+    if not isinstance(rows, list) or not all(isinstance(v, dict) for v in rows):
+        raise ValueError(f"{path} 需包含对象数组 {key}")
+    return rows
 
-    return {
-        "checked": True,
-        "ole_count": len(ole_files),
-        "dsmt4_count": dsmt4_count,
-        "bad_chars": bad_chars,
-        "keep_next_figtab": keep_next_figtab,
-        "fullwidth_spaces": fullwidth_spaces,
-        "leftover_tex": leftover_tex,
-        "raw_md": raw_md,
-        "issues": issues,
-    }
+
+def filled(value: Any) -> bool:
+    return (isinstance(value, str) and bool(value.strip()) and not SLOT.search(value)
+            and not re.fullmatch(r"<[^<>]+>", value.strip()))
+
+
+def compact(text: str) -> str:
+    return re.sub(r"\W+", "", text).casefold()
+
+
+def audit_slots(text: str, blueprint: Path | None, mode: str) -> dict:
+    by_id, by_num = {}, {}
+    idx = 0
+    for row in records(blueprint, "assets") if blueprint else []:
+        if row.get("kind") == "table":
+            continue
+        idx += 1
+        name, num = row.get("id"), row.get("number", idx)
+        if not filled(name) or name in by_id or type(num) is not int or num < 1 or num in by_num:
+            raise ValueError("蓝图图号或 ID 缺失、重复或不合法")
+        by_id[name] = row
+        by_num[num] = name
+
+    found, retained, errors = [], [], []
+    for line in text.splitlines():
+        for match in SLOT.finditer(line):
+            token = match.group()
+            found.append(token)
+            if mode != "draft" or token != line.strip():
+                errors.append(token)
+                continue
+            stable = re.fullmatch(r"\[\[FIG:([^\]\s]+)\]\]", token)
+            old = LEGACY.fullmatch(token)
+            name = stable[1] if stable else by_num.get(int(old[1])) if old else None
+            row = by_id.get(name, {})
+            valid = row.get("kind") in ("method", "apparatus", "protocol", "mixed")
+            if old and old[2]:
+                valid = valid and old[2].strip() in (row.get("title_zh"), row.get("title_en"))
+            if not valid or name in retained:
+                errors.append(token)
+            else:
+                retained.append(name)
+    return {"found": found, "allowed": retained, "invalid": errors}
+
+
+def _text(p: ET.Element) -> str:
+    return "".join(t.text or "" for t in p.iter(W + "t"))
 
 
 def read_docx_paragraphs(path: Path) -> list[str]:
-    ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
-    with zipfile.ZipFile(path, "r") as zf:
-        xml_bytes = zf.read("word/document.xml")
-    root = ET.fromstring(xml_bytes)
-    paras: list[str] = []
-    for p in root.findall(".//w:body/w:p", ns):
-        texts = [t.text for t in p.findall(".//w:t", ns) if t.text]
-        line = "".join(texts).strip()
-        if line:
-            paras.append(line)
-    return paras
+    with zipfile.ZipFile(path) as zf:
+        root = ET.fromstring(zf.read("word/document.xml"))
+    # Table cells, sidebars and content controls can contain unresolved slots.
+    return [s for p in root.iter(W + "p") if (s := _text(p).strip())]
 
 
 def load_text(path: Path) -> str:
     if path.suffix.lower() == ".docx":
         return "\n".join(read_docx_paragraphs(path))
-    return path.read_text(encoding="utf-8", errors="replace")
+    return path.read_text(encoding="utf-8-sig")
+
+
+def audit_docx_formatting(path: Path, equations: Path | None = None, allow_keepnext: bool = False) -> dict[str, Any]:
+    """Check object-to-relationship-to-binary links. No Office code is run."""
+    issues, warnings, objects = [], [], []
+    with zipfile.ZipFile(path) as zf:
+        root = ET.fromstring(zf.read("word/document.xml"))
+        rel_name = "word/_rels/document.xml.rels"
+        rels = {}
+        if rel_name in zf.namelist():
+            for node in ET.fromstring(zf.read(rel_name)):
+                rid = node.get("Id")
+                if rid in rels:
+                    issues.append(f"重复的 DOCX 关系 {rid}")
+                rels[rid] = node
+        ole_files = [s for s in zf.namelist() if s.startswith("word/embeddings/")]
+        for node in root.iter(O + "OLEObject"):
+            if node.get("ProgID") != "Equation.DSMT4":
+                continue
+            rid = node.get("{" + R + "}id", "")
+            rel = rels.get(rid)
+            target = rel.get("Target", "") if rel is not None else ""
+            member = posixpath.normpath(posixpath.join("word", target)).lstrip("/")
+            valid = (
+                bool(rid) and node.get("Type") == "Embed" and rel is not None
+                and rel.get("Type") == R + "/oleObject"
+                and rel.get("TargetMode", "Internal") == "Internal"
+                and member in ole_files and zf.getinfo(member).file_size >= 512
+            )
+            if valid:
+                with zf.open(member) as obj:
+                    valid = obj.read(8) == CFB_MAGIC
+            if not valid:
+                issues.append(f"MathType 嵌入关系或二进制头异常 {rid!r} ({member})")
+            objects.append({"rid": rid, "part": member, "linked": valid})
+
+        # Unfinished marks can survive outside the main story.
+        for part in zf.namelist():
+            if re.fullmatch(r"word/(?:header\d+|footer\d+|footnotes|endnotes)\.xml", part):
+                if any(SLOT.search(_text(p)) for p in ET.fromstring(zf.read(part)).iter(W + "p")):
+                    issues.append(f"{part} 中仍有占位标记")
+
+    if equations:
+        rows = records(equations, "equations")
+        ids = [row.get("rid") for row in rows]
+        if (not all(filled(v) for v in ids) or len(set(ids)) != len(ids)
+                or sorted(ids) != sorted(o["rid"] for o in objects)):
+            issues.append("源公式清单与 Word 中的 MathType 关系 ID 未逐一对应")
+        for row in rows:
+            if not filled(row.get("tex")) or row.get("reviewed") is not True:
+                issues.append(f"公式 {row.get('rid')} 缺源式或逐式复核记录")
+    elif objects:
+        warnings.append("尚未提供源公式清单 --equations，无法逐式核对")
+
+    if root.find(".//" + OMML + "oMath") is not None:
+        issues.append("仍有 Office 公式，待转换为目标 MathType 格式")
+    bad_chars = Counter()
+    keep_next_figtab = fullwidth_spaces = leftover_tex = raw_md = 0
+    for p in root.iter(W + "p"):
+        txt = _text(p)
+        fullwidth_spaces += txt.count("\u3000")
+        bad_chars.update(GARBLED_MATH_RE.findall(txt))
+        if "tex translation failed" in txt.lower():
+            issues.append("检测到 MathType 转换失败标记")
+        if re.search(r"\$[^$\n]+\$|\\[\[\]()]", txt):
+            leftover_tex += 1
+        if re.search(r"\*\*[^*]+\*\*|[_^]\{[^}]+\}", txt):
+            raw_md += 1
+        keep = p.find(W + "pPr/" + W + "keepNext")
+        if keep is not None and keep.get(W + "val", "1") not in {"0", "false", "off"}:
+            if p.find(".//" + W + "drawing") is not None or re.match(r"\s*(?:图|表|Fig\.|Table)\s*\d", txt):
+                keep_next_figtab += 1
+    if leftover_tex:
+        issues.append(f"{leftover_tex} 段残留 LaTeX 定界符，需完成公式转换")
+    if raw_md:
+        warnings.append(f"{raw_md} 段疑似残留未解析 Markdown 或源式标记")
+    if bad_chars:
+        warnings.append(f"检测到疑似乱码/未入 MathType 的生僻数学字符 {dict(bad_chars)}")
+    if fullwidth_spaces:
+        warnings.append(f"检测到 {fullwidth_spaces} 处全角空格（Word 显示标记下呈方框），请改用半角双空格")
+    if keep_next_figtab and not allow_keepnext:
+        warnings.append(f"检测到 {keep_next_figtab} 处图表段落含 keepNext（Word 左侧小黑点风险，如需保留请加 --allow-keepnext）")
+    return {
+        "checked": True, "ole_count": len(ole_files), "dsmt4_count": len(objects),
+        "objects": objects, "source_map_supplied": equations is not None,
+        "bad_chars": dict(bad_chars), "keep_next_figtab": keep_next_figtab,
+        "fullwidth_spaces": fullwidth_spaces, "leftover_tex": leftover_tex,
+        "raw_md": raw_md, "issues": issues, "warnings": warnings,
+    }
+
 
 
 def extract_abstract(text: str) -> str:
@@ -158,69 +248,107 @@ def parse_citation_numbers(bracket_content: str) -> list[int]:
         m_range = re.match(r"^(\d+)\s*[-–—~]\s*(\d+)$", part)
         if m_range:
             a, b = int(m_range.group(1)), int(m_range.group(2))
-            if 1 <= a <= b <= 500 and (b - a) <= 30:
+            if 1 <= a <= b <= 9999:
                 nums.extend(range(a, b + 1))
         elif part.isdigit():
             val = int(part)
-            if 1 <= val <= 500:
+            if 1 <= val <= 9999:
                 nums.append(val)
     return nums
 
 
+CITE = re.compile(r"\[(\d+(?:\s*[-–—~,，、]\s*\d+)*)\]")
+
+
 def audit_citations(body_text: str, refs_text: str, min_refs: int) -> dict[str, Any]:
-    # Count references in reference section
-    ref_nums: list[int] = []
-    for ln in refs_text.splitlines():
-        m = re.match(r"^\s*\[(\d+)\]", ln.strip())
-        if m:
-            ref_nums.append(int(m.group(1)))
-
-    ref_count = len(ref_nums)
+    ref_nums = [int(n) for n in re.findall(r"^[ \t]*\[(\d+)\]", refs_text, re.M)]
     ref_set = set(ref_nums)
-
-    # Scan in-text citations in order of appearance
-    seen_order: list[int] = []
-    seen_set: set[int] = set()
-    out_of_order: list[dict[str, int]] = []
-    max_seen = 0
-
-    for m in re.finditer(r"\[(\d+(?:\s*[-–—~,，、]\s*\d+)*)\]", body_text):
-        for n in parse_citation_numbers(m.group(1)):
-            if n not in seen_set:
-                if n > max_seen + 1:
-                    out_of_order.append({"cited": n, "expected_max_next": max_seen + 1})
-                seen_order.append(n)
-                seen_set.add(n)
-                if n > max_seen:
-                    max_seen = n
-
-    missing_in_refs = sorted(seen_set - ref_set) if ref_set else []
-    uncited_in_body = sorted(ref_set - seen_set) if ref_set else []
-
-    issues: list[str] = []
-    if ref_count < min_refs:
-        issues.append(f"文末参考文献共 {ref_count} 篇，低于要求下限 {min_refs} 篇")
+    issues, out_of_order, seen = [], [], set()
+    if ref_nums != list(range(1, len(ref_nums) + 1)):
+        issues.append("文末文献需从 [1] 连续编号，不得重复、跳号或颠倒")
+    for m in CITE.finditer(body_text):
+        for part in re.split("[,，、]", m[1]):
+            nums = parse_citation_numbers(re.sub(r"\s+", "", part))
+            if not nums:
+                issues.append(f"引用范围无效 {m[0]}")
+            for n in nums:
+                if n not in seen:
+                    if n != len(seen) + 1:
+                        out_of_order.append({"cited": n, "expected_max_next": len(seen) + 1})
+                    seen.add(n)
+    missing = sorted(seen - ref_set)
+    uncited = sorted(ref_set - seen)
+    if len(ref_set) < min_refs:
+        issues.append(f"文末参考文献共 {len(ref_set)} 篇，低于要求下限 {min_refs} 篇")
     if out_of_order:
-        sample = ", ".join(f"[{x['cited']}](预期≤[{x['expected_max_next']}])" for x in out_of_order[:6])
-        issues.append(f"正文首次引用存在跳号或乱序：{sample}")
-    if missing_in_refs:
-        issues.append(f"正文引用但文末缺失的编号：{missing_in_refs[:10]}")
-    if uncited_in_body:
-        issues.append(f"文末列出但正文未引用的编号：{uncited_in_body[:10]}")
-
+        issues.append(f"正文首次引用存在跳号或乱序 {out_of_order[:3]}")
+    if missing:
+        issues.append(f"正文引用但文末缺失的编号 {missing[:10]}")
+    if uncited:
+        issues.append(f"文末列出但正文未引用的编号 {uncited[:10]}")
     return {
-        "ref_count": ref_count,
-        "min_refs": min_refs,
-        "body_unique_cited": len(seen_set),
-        "out_of_order_count": len(out_of_order),
-        "out_of_order_sample": out_of_order[:8],
-        "missing_in_refs": missing_in_refs[:10],
-        "uncited_in_body": uncited_in_body[:10],
-        "issues": issues,
+        "ref_count": len(ref_set), "min_refs": min_refs, "body_unique_cited": len(seen),
+        "out_of_order_count": len(out_of_order), "out_of_order_sample": out_of_order[:8],
+        "missing_in_refs": missing[:10], "uncited_in_body": uncited[:10], "issues": issues,
     }
 
 
-def audit_manuscript(path: Path, min_refs: int = 30, abs_min: int = 300, abs_max: int = 400) -> dict[str, Any]:
+def audit_sources(body: str, refs: str, path: Path | None) -> list[str]:
+    """Cross-check a local verification register, never infer it from numbering."""
+    entries = {
+        int(m[1]): m[2] for m in re.finditer(
+            r"^[ \t]*\[(\d+)\](.*?)(?=^[ \t]*\[\d+\]|\Z)", refs, re.M | re.S
+        )
+    }
+    if path is None:
+        return ["需提供 --references 逐条文献核验记录"] if entries else []
+    issues = []
+    checked, identifiers = set(), set()
+    for row in records(path, "references"):
+        n = row.get("number")
+        if type(n) is not int or n not in entries or n in checked:
+            issues.append(f"文献核验记录编号无效或重复 {n!r}")
+            continue
+        checked.add(n)
+        if not all(filled(row.get(k)) for k in ("authors", "title", "claim")) or row.get("verified") is not True:
+            issues.append(f"[{n}] 缺作者、题名、论断原文或已核验状态")
+            continue
+        year = str(row.get("year", ""))
+        if not re.fullmatch(r"[12]\d{3}", year) or year not in entries[n]:
+            issues.append(f"[{n}] 年份缺失或与文末著录不符")
+        doi, url = row.get("doi", ""), row.get("url", "")
+        if filled(doi):
+            identifier = re.sub(r"^https?://(?:dx\.)?doi.org/", "", doi.strip().lower())
+            if not re.fullmatch(r"10\.\d{4,9}/\S+", identifier):
+                issues.append(f"[{n}] DOI 格式错误")
+            if re.search(r"10\.\d{4,9}/", entries[n]) and identifier not in entries[n].lower():
+                issues.append(f"[{n}] DOI 与文末著录不符")
+        elif filled(url) and urlparse(url).scheme in {"http", "https"} and urlparse(url).hostname:
+            identifier = url.strip().rstrip("/")
+        else:
+            issues.append(f"[{n}] 缺 DOI 或完整来源链接")
+            continue
+        if identifier in identifiers:
+            issues.append(f"[{n}] 核验表中来源标识重复")
+        identifiers.add(identifier)
+        title = compact(row["title"])
+        if not title or title not in compact(entries[n]):
+            issues.append(f"[{n}] 题名与文末著录不符")
+        if not any(row["claim"].strip() in line and any(
+            n in parse_citation_numbers(re.sub(r"\s+", "", token)) for token in CITE.findall(line)
+        ) for line in body.splitlines()):
+            issues.append(f"[{n}] 核验论断与引文未在同段匹配")
+    if checked != set(entries):
+        issues.append(f"缺文献核验记录 {sorted(set(entries) - checked)[:10]}")
+    return issues
+
+
+def audit_manuscript(path: Path, min_refs: int = 30, abs_min: int = 300, abs_max: int = 400,
+                     *, mode: str = "final", strict: bool = False, blueprint: Path | None = None,
+                     references: Path | None = None, equations: Path | None = None,
+                     allow_keepnext: bool = False) -> dict[str, Any]:
+    if mode not in {"draft", "final", "quick"} or min_refs < 0 or not 0 <= abs_min <= abs_max:
+        raise ValueError("质检模式或字数、文献数范围无效")
     text = load_text(path)
     blockers: list[str] = []
     warnings: list[str] = []
@@ -261,25 +389,17 @@ def audit_manuscript(path: Path, min_refs: int = 30, abs_min: int = 300, abs_max
     cit = audit_citations(body_text, refs_text, min_refs=min_refs)
     blockers.extend(cit["issues"])
 
-    # 4. Chapter 2 purity check (no concrete dataset/hyperparameter leakage)
-    ch2_leaks: list[str] = []
-    if "2 研究方法" in chapter_positions and "3 试验介绍" in chapter_positions:
-        p2, p3 = chapter_positions["2 研究方法"], chapter_positions["3 试验介绍"]
-        if p2 < p3:
-            ch2_text = text[p2:p3]
-            for kw in CH2_LEAK_KEYWORDS:
-                if re.search(re.escape(kw), ch2_text, re.I):
-                    ch2_leaks.append(kw)
+    evidence_issues = audit_sources(body_text, refs_text, references)
+    (blockers if mode == "final" else warnings).extend(evidence_issues)
+    p2 = chapter_positions.get("2 研究方法")
+    p3 = chapter_positions.get("3 试验介绍")
+    ch2_leaks = SETTING.findall(text[p2:p3]) if p2 is not None and p3 is not None else []
     if ch2_leaks:
-        warnings.append(
-            "第 2 章（研究方法）疑似混入具体试验/代码参数词，请复核是否应移至第 3 章："
-            + "、".join(ch2_leaks)
-        )
+        warnings.append("第 2 章疑似出现具体试验设置，请复核 " + "、".join(ch2_leaks[:10]))
 
-    # 5. Unresolved placeholders & internal heading tags
-    placeholders = re.findall(r"[\[【](?:待核实|待补|待插图|TODO)[^\]】]{0,40}[\]】]", text, re.I)
-    if placeholders:
-        warnings.append(f"正文存在 {len(placeholders)} 处待补/待核实标记：{placeholders[:5]}")
+    slots = audit_slots(text, blueprint, mode)
+    if slots["invalid"]:
+        blockers.append(f"有未完成、未授权或重复占位 {slots['invalid'][:5]}")
 
     heading_lines = [
         ln.strip() for ln in text.splitlines()
@@ -293,85 +413,78 @@ def audit_manuscript(path: Path, min_refs: int = 30, abs_min: int = 300, abs_max
     if phrase_hits:
         warnings.append(f"正文出现学位论文腔或 AI 套话（不符合国际 SCI 语境）：{'、'.join(phrase_hits)}")
 
-    # 6. Word-specific formatting audit (.docx only)
-    docx_fmt = audit_docx_formatting(path) if path.suffix.lower() == ".docx" else {"checked": False}
-    if docx_fmt.get("checked"):
-        blockers.extend(docx_fmt["issues"])
-
-    verdict = "质检通过" if not blockers else f"发现 {len(blockers)} 项需修正问题"
+    is_word = path.suffix.lower() == ".docx"
+    if equations and not is_word:
+        raise ValueError("--equations 仅用于 DOCX 中的 MathType 对照")
+    docx_fmt = audit_docx_formatting(path, equations, allow_keepnext=allow_keepnext) if is_word else {"checked": False}
+    if is_word:
+        (blockers if mode in {"final", "quick"} else warnings).extend(docx_fmt["issues"])
+        warnings.extend(docx_fmt["warnings"])
+        if mode == "final" and docx_fmt["dsmt4_count"] and not equations:
+            blockers.append("终稿存在 MathType 公式但缺逐式核验清单")
+    if strict and warnings:
+        blockers.append(f"严格模式需处理全部 {len(warnings)} 条警告")
+    verdict = "自动检查通过" if not blockers else f"发现 {len(blockers)} 项阻断"
+    if warnings and not blockers:
+        verdict = "自动检查通过，仍有待复核警告"
     return {
-        "file": str(path),
-        "verdict": verdict,
-        "abstract_chars": abs_len,
-        "abstract_range": [abs_min, abs_max],
-        "missing_chapters": missing_chapters,
-        "citations": cit,
-        "ch2_leak_warnings": ch2_leaks,
-        "placeholders_count": len(placeholders),
-        "docx_format": docx_fmt,
-        "blockers": blockers,
-        "warnings": warnings,
+        "file": str(path), "mode": mode, "strict": strict, "verdict": verdict,
+        "abstract_chars": abs_len, "abstract_range": [abs_min, abs_max],
+        "missing_chapters": missing_chapters, "chapters_in_order": found_order == sorted_order,
+        "citations": cit, "reference_record_issues": evidence_issues,
+        "reference_register_supplied": references is not None, "ch2_leak_warnings": ch2_leaks,
+        "placeholders_count": len(slots["found"]), "slots": slots,
+        "docx_format": docx_fmt, "blockers": blockers, "warnings": warnings,
+        "limits": "仅核对稿件与本地记录，文献真伪、论据、逐式内容、Word 可编辑性及渲染版面需另行核实。",
     }
 
 
 def render_md(rep: dict[str, Any]) -> str:
-    out_cnt = rep["citations"]["out_of_order_count"]
-    cit_order_str = "严格递增无跳号" if out_cnt == 0 else f"存在 {out_cnt} 处跳号/乱序"
     lines = [
-        "# SCI 论文个人规范自动质检报告",
-        "",
-        f"- **检测文件**：`{rep['file']}`",
-        f"- **综合结论**：**{rep['verdict']}**",
-        "",
-        "## 1. 核心硬指标",
-        f"- 中文摘要字数：**{rep['abstract_chars']} 字**（要求 {rep['abstract_range'][0]}–{rep['abstract_range'][1]} 字）",
-        f"- 五章与参考文献结构：{'齐全且顺序正确' if not rep['missing_chapters'] else '缺失：' + '、'.join(rep['missing_chapters'])}",
-        f"- 参考文献总数：**{rep['citations']['ref_count']} 篇**（要求 ≥ {rep['citations']['min_refs']} 篇；正文去重实引 {rep['citations']['body_unique_cited']} 篇）",
-        f"- 正文首次引用顺序：{cit_order_str}",
-        f"- 未清理待补占位：{rep['placeholders_count']} 处",
+        "# 五章稿件质检报告",
+        f"- {rep['file']}  ({rep['mode']}, strict={rep['strict']})",
+        f"- **{rep['verdict']}**",
+        f"- 摘要非空白字符 {rep['abstract_chars']}，参考文献 {rep['citations']['ref_count']} 篇",
+        f"- 稿件占位 {rep['placeholders_count']} 处，蓝图许可 {len(rep['slots']['allowed'])} 处",
     ]
-    dfmt = rep.get("docx_format") or {}
-    if dfmt.get("checked"):
-        lines.extend([
-            f"- 原生 MathType (DSMT4) 公式：**{dfmt['dsmt4_count']} 个**（OLE 嵌入 {dfmt['ole_count']} 个）",
-            f"- 生僻乱码数学字符：**{len(dfmt['bad_chars'])} 种** | 图表前黑点(`keepNext`)：**{dfmt['keep_next_figtab']} 处** | 全角空格方框(`U+3000`)：**{dfmt.get('fullwidth_spaces', 0)} 处**",
-        ])
-    lines.append("")
-    if rep["blockers"]:
-        lines.append("## 2. 必须修正项（阻断）")
-        for b in rep["blockers"]:
-            lines.append(f"- [阻断] {b}")
-        lines.append("")
-    if rep["warnings"]:
-        lines.append("## 3. 人工复核提示（警告）")
-        for w in rep["warnings"]:
-            lines.append(f"- [提示] {w}")
-        lines.append("")
-    return "\n".join(lines)
+    doc = rep["docx_format"]
+    if doc["checked"]:
+        lines.append(f"- 正文 MathType 对象 {doc['dsmt4_count']} 个，图表段落分页属性 keepNext {doc['keep_next_figtab']} 处")
+    lines.extend(f"- [阻断] {s}" for s in rep["blockers"])
+    lines.extend(f"- [警告] {s}" for s in rep["warnings"])
+    return "\n".join(lines + ["", rep["limits"]])
 
 
 def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-
-    parser = argparse.ArgumentParser(description="Audit 5-chapter SCI manuscript.")
-    parser.add_argument("manuscript", help="Path to .md, .txt, or .docx file")
-    parser.add_argument("--min-refs", type=int, default=30, help="Minimum total references (default 30)")
-    parser.add_argument("--abs-min", type=int, default=300, help="Minimum Chinese abstract chars")
-    parser.add_argument("--abs-max", type=int, default=400, help="Maximum Chinese abstract chars")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("manuscript", type=Path, help="Chinese .md, .txt or .docx manuscript")
+    parser.add_argument("--mode", choices=["draft", "final", "quick"], default="final")
+    parser.add_argument("--strict", action="store_true", help="Treat all warnings as blocking")
+    parser.add_argument("--allow-keepnext", action="store_true", help="Do not warn on Word keepNext on figure/table paragraphs")
+    parser.add_argument("--blueprint", type=Path, help="Asset register JSON for allowed draft slots")
+    parser.add_argument("--references", type=Path, help="Reference verification JSON")
+    parser.add_argument("--equations", type=Path, help="Word MathType rId and TeX verification JSON")
+    parser.add_argument("--min-refs", type=int, default=30)
+    parser.add_argument("--abs-min", type=int, default=300)
+    parser.add_argument("--abs-max", type=int, default=400)
     parser.add_argument("--json", action="store_true", help="Output raw JSON")
     args = parser.parse_args()
-
-    path = Path(args.manuscript).resolve()
-    if not path.is_file():
-        print(f"File not found: {path}", file=sys.stderr)
+    args_dict = vars(args).copy()
+    path = args_dict.pop("manuscript").resolve()
+    args_dict.pop("json")
+    try:
+        if path.suffix.lower() not in {".docx", ".txt", ".md"}:
+            raise ValueError("仅支持 Markdown、TXT、DOCX")
+        rep = audit_manuscript(path, **args_dict)
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile, ET.ParseError) as exc:
+        if args.json:
+            print(json.dumps({"error": str(exc)}, ensure_ascii=False))
+        else:
+            print(f"输入错误 {exc}", file=sys.stderr)
         return 2
-
-    rep = audit_manuscript(path, min_refs=args.min_refs, abs_min=args.abs_min, abs_max=args.abs_max)
-    if args.json:
-        print(json.dumps(rep, ensure_ascii=False, indent=2))
-    else:
-        print(render_md(rep))
+    print(json.dumps(rep, ensure_ascii=False, indent=2) if args.json else render_md(rep))
     return 0 if not rep["blockers"] else 1
 
 

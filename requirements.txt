@@ -1,8 +1,8 @@
-# Optional dependencies for .docx auditing and 600 DPI scientific plotting.
-# Core SKILL.md workflows and Markdown/PPTX/Git auditing scripts use Python stdlib only.
+# Optional dependencies. The CLI, offline audits and installer use the Python standard library.
+# Install python-docx to assemble a new Word file from a matching Word draft.
 python-docx>=1.1.0
+# Plotting real data. Actual requirements depend on the project's plotting code.
 matplotlib>=3.7.0
 numpy>=1.24.0
 pandas>=2.0.0
-# Windows-only optional dependency for automatic Word + MathType (Equation.DSMT4) conversion:
-# pywin32>=306
+# Some local Word/MathType conversion workflows on Windows may also need pywin32.

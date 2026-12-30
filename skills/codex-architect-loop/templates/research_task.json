@@ -1,0 +1,36 @@
+{
+  "task_id": "T1",
+  "objective": "在开发集比较基线和候选方法对低负载与高负载工况的分级表现。用同一划分、种子及评价规则，另派一单运行基线。",
+  "acceptance": "完整保留每个种子的两种工况和两项指标，复算均值。无论是否优于基线都报告，检查异常会话和失败样本。",
+  "protocol_id": "P1",
+  "phase": "dev",
+  "data_version": "data-v1",
+  "split_id": "session-v1",
+  "inputs": [
+    "src/evaluate.py",
+    "configs/candidate.json"
+  ],
+  "conditions": [
+    "low",
+    "high"
+  ],
+  "metrics": [
+    "macro_f1",
+    "balanced_accuracy"
+  ],
+  "seeds": [
+    42,
+    102
+  ],
+  "runs": [
+    {
+      "run_id": "T1-seed42",
+      "seed": 42
+    },
+    {
+      "run_id": "T1-seed102",
+      "seed": 102
+    }
+  ],
+  "summary_file": "runs/T1/summary.csv"
+}
