@@ -16,7 +16,7 @@ def manuscript(slot="", citations=False):
     cite = "此处为引文验证测试[1]。" if citations else "测试引言"
     ref = "[1] TEST AUTHOR. Synthetic audit fixture. 2025." if citations else ""
     return (
-        "摘要：" + "测试" * 160 + "\n关键词：测试\n"
+        "摘要：针对合成测试问题，提出测试方法。" + "测试" * 152 + "\n关键词：测试\n"
         f"1 引言\n{cite}\n2 研究方法\n{slot}\n3 试验介绍\n模拟\n"
         f"4 结果与讨论\n无实测数据\n5 总结\n测试\n参考文献\n{ref}\n"
     )
@@ -36,7 +36,7 @@ def word_fixture(path, *, table_text="", embed=False, target="embeddings/eq.bin"
     w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
     r = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
     o = "urn:schemas-microsoft-com:office:office"
-    ps = "".join(f"<w:p><w:r><w:t>{escape(s)}</w:t></w:r></w:p>" for s in manuscript(body).splitlines())
+    ps = "".join(f"<w:p><w:r><w:t>{escape(s)}</w:t></w:r></w:p>" for s in manuscript(body).splitlines() if s.strip())
     ps += (
         '<w:p><w:pPr><w:keepNext/></w:pPr><w:r><w:t>图 1 示例</w:t></w:r></w:p>'
         '<w:p><w:pPr><w:keepNext w:val="0"/></w:pPr><w:r><w:t>图 2 示例</w:t></w:r></w:p>'
@@ -195,6 +195,54 @@ class TestManuscript(unittest.TestCase):
         self.paper.write_text(manuscript("Jose\u0301 \u0301 □ � ∑ x\u0302 = 1"), encoding="utf-8")
         report = self.audit("--strict", status=1)
         self.assertEqual(report["characters"]["bad_chars"], {"\u0301": 1, "□": 1, "�": 1, "∑": 1, "\u0302": 1})
+
+    def test_v202_abstract_empty_lines_formula_table_and_recent_refs(self):
+        # 1. Abstract not starting with "针对" warns
+        bad_abs = manuscript().replace("摘要：针对合成测试问题，提出测试方法。", "摘要：背景铺垫句子。针对合成测试问题。", 1)
+        self.paper.write_text(bad_abs, encoding="utf-8")
+        r_abs = self.audit()
+        self.assertTrue(any("针对" in w for w in r_abs["warnings"]))
+
+        # 2. Recent 5-year reference ratio < 50% warns (5 refs, only 2 recent = 40%)
+        cites = "引用[1-5]。"
+        refs = "\n".join([
+            "[1] A. Old one. J. Test, 2018, 1: 1.",
+            "[2] B. Old two. J. Test, 2019, 1: 2.",
+            "[3] C. Old three. J. Test, 2020, 1: 3.",
+            "[4] D. New one. J. Test, 2024, 1: 4.",
+            "[5] E. New two. J. Test, 2025, 1: 5.",
+        ])
+        self.paper.write_text(
+            "摘要：针对合成测试问题，提出测试方法。" + "测试" * 152 + "\n关键词：测试\n"
+            f"1 引言\n{cites}\n2 研究方法\n方法\n3 试验介绍\n模拟\n4 结果与讨论\n讨论\n5 总结\n测试\n参考文献\n{refs}\n",
+            encoding="utf-8",
+        )
+        r_rec = self.audit("--mode", "quick", "--ref-year", "2026")
+        self.assertEqual(r_rec["citations"]["recent_count"], 2)
+        self.assertTrue(any("近 5 年" in w for w in r_rec["warnings"]))
+
+        # 3. DOCX empty paragraph + formula layout table both warn
+        self.paper = self.root / "layout.docx"
+        w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+        r_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+        o_ns = "urn:schemas-microsoft-com:office:office"
+        ps = "".join(f"<w:p><w:r><w:t>{escape(s)}</w:t></w:r></w:p>" for s in manuscript().splitlines() if s.strip())
+        ps += "<w:p/>"  # stray empty paragraph
+        ps += (
+            '<w:tbl><w:tr>'
+            '<w:tc><w:p><w:r><w:object><o:OLEObject Type="Embed" ProgID="Equation.DSMT4" r:id="rId3"/></w:object></w:r></w:p></w:tc>'
+            '<w:tc><w:p><w:r><w:t>(1)</w:t></w:r></w:p></w:tc>'
+            '</w:tr></w:tbl>'
+        )
+        with ZipFile(self.paper, "w") as archive:
+            archive.writestr("word/document.xml", f'<w:document xmlns:w="{w}" xmlns:r="{r_ns}" xmlns:o="{o_ns}"><w:body>{ps}</w:body></w:document>')
+            archive.writestr("word/_rels/document.xml.rels", f'<Relationships><Relationship Id="rId3" Type="{r_ns}/oleObject" Target="embeddings/eq.bin"/></Relationships>')
+            archive.writestr("word/embeddings/eq.bin", bytes.fromhex("D0CF11E0A1B11AE1") + bytes(504))
+        r_doc = self.audit("--mode", "quick")
+        self.assertEqual(r_doc["docx_format"]["empty_paragraphs"], 1)
+        self.assertEqual(r_doc["docx_format"]["formula_tables"], 1)
+        self.assertTrue(any("空回车段落" in w for w in r_doc["warnings"]))
+        self.assertTrue(any("表格排版" in w for w in r_doc["warnings"]))
 
     def test_malformed_input(self):
         self.audit("--blueprint", self.save("bad", {}), status=2)

@@ -7,6 +7,7 @@ verify the publication, render Word, or open a MathType object.
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
 import json
 import posixpath
 import re
@@ -229,17 +230,42 @@ def audit_docx_formatting(path: Path, equations: Path | None = None, allow_keepn
         if keep is not None and keep.get(W + "val", "1") not in {"0", "false", "off"}:
             if p.find(".//" + W + "drawing") is not None or re.match(r"\s*(?:图|表|Fig\.|Table)\s*\d", txt):
                 keep_next_figtab += 1
+    body_node = root.find(W + "body")
+    empty_paragraphs = 0
+    formula_tables = 0
+    if body_node is not None:
+        for child in body_node:
+            if child.tag == W + "p":
+                has_media = (
+                    child.find(".//" + W + "drawing") is not None
+                    or child.find(".//" + O + "OLEObject") is not None
+                    or child.find(".//" + W + "pict") is not None
+                    or child.find(".//" + W + "br") is not None
+                )
+                if not _text(child).strip() and not has_media:
+                    empty_paragraphs += 1
+            elif child.tag == W + "tbl":
+                rows = child.findall(W + "tr")
+                if len(rows) == 1 and child.find(".//" + O + "OLEObject") is not None:
+                    tbl_txt = "".join(_text(p) for p in child.iter(W + "p"))
+                    if re.search(r"[(（]\s*\d+\s*[)）]", tbl_txt):
+                        formula_tables += 1
     if leftover_tex:
         issues.append(f"{leftover_tex} 段残留 LaTeX 定界符，需完成公式转换")
     if raw_md:
         warnings.append(f"{raw_md} 段疑似残留未解析 Markdown 或源式标记")
     warnings.extend(characters["warnings"])
+    if empty_paragraphs:
+        warnings.append(f"检测到 {empty_paragraphs} 处多余空回车段落，请删除并改用段前/段后间距")
+    if formula_tables:
+        warnings.append(f"检测到 {formula_tables} 个独立公式使用了表格排版，请改为纯段落双制表位（\\t公式\\t(n)）")
     if keep_next_figtab and not allow_keepnext:
         warnings.append(f"检测到 {keep_next_figtab} 处图表段落含 keepNext（Word 左侧小黑点风险，如需保留请加 --allow-keepnext）")
     return {
         "checked": True, "ole_count": len(ole_files), "dsmt4_count": len(objects),
         "objects": objects, "source_map_supplied": equations is not None,
         "bad_chars": characters["bad_chars"], "keep_next_figtab": keep_next_figtab,
+        "empty_paragraphs": empty_paragraphs, "formula_tables": formula_tables,
         "fullwidth_spaces": characters["fullwidth_spaces"], "leftover_tex": leftover_tex,
         "raw_md": raw_md, "issues": issues, "warnings": warnings,
     }
@@ -283,10 +309,18 @@ def parse_citation_numbers(bracket_content: str) -> list[int]:
 CITE = re.compile(r"\[(\d+(?:\s*[-–—~,，、]\s*\d+)*)\]")
 
 
-def audit_citations(body_text: str, refs_text: str, min_refs: int) -> dict[str, Any]:
-    ref_nums = [int(n) for n in re.findall(r"^[ \t]*\[(\d+)\]", refs_text, re.M)]
+def audit_citations(
+    body_text: str, refs_text: str, min_refs: int,
+    *, recent_years: int = 5, min_recent_ratio: float = 0.50, ref_year: int | None = None,
+) -> dict[str, Any]:
+    ref_entries = [
+        (int(m[1]), m[2].strip()) for m in re.finditer(
+            r"^[ \t]*\[(\d+)\](.*?)(?=^[ \t]*\[\d+\]|\Z)", refs_text, re.M | re.S
+        )
+    ]
+    ref_nums = [n for n, _ in ref_entries]
     ref_set = set(ref_nums)
-    issues, out_of_order, seen = [], [], set()
+    issues, warnings, out_of_order, seen = [], [], [], set()
     if ref_nums != list(range(1, len(ref_nums) + 1)):
         issues.append("文末文献需从 [1] 连续编号，不得重复、跳号或颠倒")
     for m in CITE.finditer(body_text):
@@ -309,10 +343,29 @@ def audit_citations(body_text: str, refs_text: str, min_refs: int) -> dict[str, 
         issues.append(f"正文引用但文末缺失的编号 {missing[:10]}")
     if uncited:
         issues.append(f"文末列出但正文未引用的编号 {uncited[:10]}")
+    anchor_year = ref_year if ref_year is not None else datetime.now().year
+    cutoff_year = anchor_year - recent_years + 1
+    parsed_years = []
+    for _, entry_txt in ref_entries:
+        m_pub = re.search(r"(?:,\s*|\()((?:19|20)\d{2})(?:[,\.\)\s:]|$)", entry_txt)
+        if m_pub:
+            parsed_years.append(int(m_pub.group(1)))
+        else:
+            m_any = re.search(r"\b((?:19|20)\d{2})\b", entry_txt)
+            parsed_years.append(int(m_any.group(1)) if m_any else None)
+    recent_count = sum(1 for y in parsed_years if y is not None and y >= cutoff_year)
+    recent_ratio = round(recent_count / len(ref_entries), 4) if ref_entries else 0.0
+    if min_recent_ratio > 0 and len(ref_entries) >= 5 and recent_ratio < min_recent_ratio:
+        warnings.append(
+            f"近 {recent_years} 年（{cutoff_year}–{anchor_year}）参考文献仅 {recent_count}/{len(ref_entries)} 篇"
+            f"（{recent_ratio:.1%}），低于要求下限 {min_recent_ratio:.0%}"
+        )
     return {
         "ref_count": len(ref_set), "min_refs": min_refs, "body_unique_cited": len(seen),
+        "recent_cutoff_year": cutoff_year, "recent_count": recent_count, "recent_ratio": recent_ratio,
         "out_of_order_count": len(out_of_order), "out_of_order_sample": out_of_order[:8],
-        "missing_in_refs": missing[:10], "uncited_in_body": uncited[:10], "issues": issues,
+        "missing_in_refs": missing[:10], "uncited_in_body": uncited[:10],
+        "issues": issues, "warnings": warnings,
     }
 
 
@@ -370,7 +423,8 @@ def audit_sources(body: str, refs: str, path: Path | None) -> list[str]:
 def audit_manuscript(path: Path, min_refs: int = 30, abs_min: int = 300, abs_max: int = 400,
                      *, mode: str = "final", strict: bool = False, blueprint: Path | None = None,
                      references: Path | None = None, equations: Path | None = None,
-                     allow_keepnext: bool = False) -> dict[str, Any]:
+                     allow_keepnext: bool = False, recent_years: int = 5,
+                     min_recent_ratio: float = 0.50, ref_year: int | None = None) -> dict[str, Any]:
     if mode not in {"draft", "final", "quick"} or min_refs < 0 or not 0 <= abs_min <= abs_max:
         raise ValueError("质检模式或字数、文献数范围无效")
     text = nfc(load_text(path))
@@ -383,8 +437,11 @@ def audit_manuscript(path: Path, min_refs: int = 30, abs_min: int = 300, abs_max
     abs_len = len(abs_clean)
     if not abstract:
         blockers.append("未检测到中文摘要段（需包含“摘要”标题）")
-    elif not (abs_min <= abs_len <= abs_max):
-        blockers.append(f"中文摘要字数为 {abs_len} 字，超出设定区间 {abs_min}–{abs_max} 字")
+    else:
+        if not (abs_min <= abs_len <= abs_max):
+            blockers.append(f"中文摘要字数为 {abs_len} 字，超出设定区间 {abs_min}–{abs_max} 字")
+        if not abs_clean.startswith("针对"):
+            warnings.append("中文摘要建议第一句直接以“针对……问题，提出……”切入（不先写背景铺垫句）")
 
     # 2. Five chapters + References check
     chapter_positions: dict[str, int] = {}
@@ -410,8 +467,12 @@ def audit_manuscript(path: Path, min_refs: int = 30, abs_min: int = 300, abs_max
     body_text = text[:ref_pos] if ref_pos is not None else text
     refs_text = text[ref_pos:] if ref_pos is not None else ""
 
-    cit = audit_citations(body_text, refs_text, min_refs=min_refs)
+    cit = audit_citations(
+        body_text, refs_text, min_refs=min_refs,
+        recent_years=recent_years, min_recent_ratio=min_recent_ratio, ref_year=ref_year,
+    )
     blockers.extend(cit["issues"])
+    warnings.extend(cit["warnings"])
 
     evidence_issues = audit_sources(body_text, refs_text, references)
     (blockers if mode == "final" else warnings).extend(evidence_issues)
@@ -470,16 +531,24 @@ def audit_manuscript(path: Path, min_refs: int = 30, abs_min: int = 300, abs_max
 
 
 def render_md(rep: dict[str, Any]) -> str:
+    cit = rep["citations"]
+    recent_note = (
+        f"（近 {cit['recent_cutoff_year']}+ 年 {cit['recent_count']}/{cit['ref_count']} = {cit['recent_ratio']:.1%}）"
+        if cit["ref_count"] else ""
+    )
     lines = [
         "# 五章稿件质检报告",
         f"- {rep['file']}  ({rep['mode']}, strict={rep['strict']})",
         f"- **{rep['verdict']}**",
-        f"- 摘要非空白字符 {rep['abstract_chars']}，参考文献 {rep['citations']['ref_count']} 篇",
+        f"- 摘要非空白字符 {rep['abstract_chars']}，参考文献 {cit['ref_count']} 篇{recent_note}",
         f"- 稿件占位 {rep['placeholders_count']} 处，蓝图许可 {len(rep['slots']['allowed'])} 处",
     ]
     doc = rep["docx_format"]
     if doc["checked"]:
-        lines.append(f"- 正文 MathType 对象 {doc['dsmt4_count']} 个，图表段落分页属性 keepNext {doc['keep_next_figtab']} 处")
+        lines.append(
+            f"- 正文 MathType 对象 {doc['dsmt4_count']} 个，图表段落分页属性 keepNext {doc['keep_next_figtab']} 处，"
+            f"空回车段落 {doc['empty_paragraphs']} 处，公式表格 {doc['formula_tables']} 个"
+        )
     lines.extend(f"- [阻断] {s}" for s in rep["blockers"])
     lines.extend(f"- [警告] {s}" for s in rep["warnings"])
     return "\n".join(lines + ["", rep["limits"]])
@@ -497,6 +566,9 @@ def main() -> int:
     parser.add_argument("--references", type=Path, help="Reference verification JSON")
     parser.add_argument("--equations", type=Path, help="Word MathType rId and TeX verification JSON")
     parser.add_argument("--min-refs", type=int, default=30)
+    parser.add_argument("--recent-years", type=int, default=5)
+    parser.add_argument("--min-recent-ratio", type=float, default=0.50)
+    parser.add_argument("--ref-year", type=int, default=None)
     parser.add_argument("--abs-min", type=int, default=300)
     parser.add_argument("--abs-max", type=int, default=400)
     parser.add_argument("--json", action="store_true", help="Output raw JSON")

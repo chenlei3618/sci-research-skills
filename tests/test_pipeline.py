@@ -352,7 +352,8 @@ class Workflow(unittest.TestCase):
         def write_word(wrong):
             doc = Document()
             for s in self.read("manuscript/draft.v2.md").splitlines():
-                doc.add_paragraph(s.replace("见图 1", "见图 9") if wrong else s)
+                if s.strip():
+                    doc.add_paragraph(s.replace("见图 1", "见图 9") if wrong else s)
             doc.save(str(f))
 
         write_word(True)
@@ -379,6 +380,8 @@ class Workflow(unittest.TestCase):
         report = "docs/audit/assembled.docx.json"
         doc = Document()
         for line in self.read("manuscript/draft.v2.md").splitlines():
+            if not line.strip():
+                continue
             paragraph = doc.add_paragraph(line)
             if line == "[[FIG:flow]]":
                 paragraph.paragraph_format.keep_with_next = True
